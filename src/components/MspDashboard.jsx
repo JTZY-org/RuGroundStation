@@ -5,6 +5,8 @@ import {
   parseMSPFrame, 
   decodeMSPPayload
 } from '../utils/mspProtocol';
+import { useEr2Agent } from '../hooks/useEr2Agent';
+import { Er2ControlPanel } from './Er2ControlPanel';
 import './MspDashboard.css';
 
 // 云台预设
@@ -15,6 +17,11 @@ const POS_STEP_CM = 100;
 
 const i16Le = (n) => {
   const v = Math.max(-32768, Math.min(32767, Math.round(n))) & 0xffff;
+  return [v & 0xff, (v >> 8) & 0xff];
+};
+
+const u16Le = (n) => {
+  const v = Math.max(0, Math.min(65535, Math.round(n))) & 0xffff;
   return [v & 0xff, (v >> 8) & 0xff];
 };
 
@@ -39,7 +46,50 @@ const buildRangeHoldPayload = (enabled) => [0xD4, enabled ? 0x01 : 0x00];
 const buildPosHorizPayload = (xCm, yCm) => [0xD1, ...i16Le(xCm), ...i16Le(yCm)];
 const buildPosVertPayload = (altCm) => [0xD2, ...i16Le(altCm)];
 
+// 纯航向教学 PID 箱体模式 (契约 box-yaw-track-v2，Roll/Pitch 锁死 0°)
+const BOX_IDLE_MIN_US = 1000;
+const BOX_IDLE_MAX_US = 1450;
+const BOX_YAW_OFFSET_MAX_DEG = 90;
+const BOX_IDLE_PRESETS = [1150, 1200, 1250, 1300, 1350];
+const BOX_YAW_STEP_PRESETS = [-45, -30, 0, 30, 45];
+const BOX_YAW_SLIDER_THROTTLE_MS = 90;
+const buildBoxEnablePayload = (idleUs = null) => {
+  if (idleUs == null) return [0xE0, 0x01];
+  const clamped = Math.max(BOX_IDLE_MIN_US, Math.min(BOX_IDLE_MAX_US, Math.round(idleUs)));
+  return [0xE0, 0x01, ...u16Le(clamped)];
+};
+const buildBoxDisablePayload = () => [0xE0, 0x00];
+const buildBoxManualYawPayload = (yawOffsetDeg) => {
+  const yawCdeg = Math.max(-9000, Math.min(9000, Math.round(yawOffsetDeg * 100)));
+  return [0xE0, 0x02, ...i16Le(yawCdeg)];
+};
+const buildBoxResumeVisualPayload = () => [0xE0, 0x03];
+
+// 目标 Track ID 锁定指令 (契约 target-select-lock-v1，4B LE: <BBH)
+const buildSelectTargetPayload = (trackId) => {
+  const id = Math.max(0, Math.min(65535, Math.round(Number(trackId) || 0)));
+  return id > 0 ? [0xD6, 0x01, ...u16Le(id)] : [0xD6, 0x00, 0x00, 0x00];
+};
+
 const TRACK_JUDGE_STALE_MS = 1000;
+const MOTOR_STATUS_STALE_MS = 1000;
+const BOX_STATUS_STALE_MS = 1000;
+const TARGET_LOCK_STALE_MS = 1200;
+const ER2_ACTION_STALE_MS = 3000;
+const MAX_CMD31_DRAIN_BURST = 6;
+
+const pwmToPercent = (pwm) => {
+  if (pwm == null || !Number.isFinite(pwm)) return 0;
+  return Math.max(0, Math.min(100, Math.round(((pwm - 1000) / 1000) * 100)));
+};
+
+const motorLevelClass = (pwm, armed) => {
+  if (pwm == null) return 'na';
+  if (!armed || pwm <= 1050) return 'idle';
+  if (pwm > 1850) return 'peak';
+  if (pwm > 1600) return 'high';
+  return 'active';
+};
 
 const viewAngleDeg = (errorPx, frameWidth) => {
   const half = Math.max(1, Math.floor(frameWidth / 2));
@@ -91,9 +141,22 @@ const gpsFixLabel = (fix) => {
   return fix || '未知';
 };
 
-export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnected, rtspConnected, deviceIp }) {
+export function MspDashboard({
+  onYoloBoxUpdate,
+  onTargetLockUpdate,
+  registerSelectTargetHandler,
+  onTelemetryUpdate,
+  captureFrame,
+  onEr2AnnotationUpdate,
+  onEr2RunningChange,
+  streamConnected,
+  rtspConnected,
+  deviceIp
+}) {
   const isStreamActive = streamConnected !== undefined ? streamConnected : rtspConnected;
   const wsUrl = `ws://${deviceIp}:27015`;
+  const [manualGcsConnect, setManualGcsConnect] = useState(false);
+  const shouldConnect = Boolean(isStreamActive || manualGcsConnect);
   const [isConnected, setIsConnected] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeTab, setActiveTab] = useState('tracking'); // 'tracking' | 'flight' | 'manual' // 'tracking' | 'flight' | 'manual'
@@ -135,10 +198,25 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
   const [flightFollowOn, setFlightFollowOn] = useState(false);
   const [rangeHoldOn, setRangeHoldOn] = useState(false);
 
-  // 机端跟踪状态回传 (0xFD 0x01 / 0x02 / 0x03)
+  // 机端跟踪状态回传 (0xFD 0x01 / 0x02 / 0x03)、实时电机 (0xFD 0x04) 与教学箱体模式 (0xFD 0x05)
   const [trackJudge, setTrackJudge] = useState(null);
   const [flightJudge, setFlightJudge] = useState(null);
   const [rangeJudge, setRangeJudge] = useState(null);
+  const [motorStatus, setMotorStatus] = useState(null);
+  const [boxStatus, setBoxStatus] = useState(null);
+  const [targetLock, setTargetLock] = useState(null);
+  const [er2ActionStatus, setEr2ActionStatus] = useState(null);
+  const latestYoloRef = useRef([]);
+  const telemetryRef = useRef(telemetry);
+  telemetryRef.current = telemetry;
+  const targetLockRef = useRef(targetLock);
+  targetLockRef.current = targetLock;
+  const er2ActionStatusRef = useRef(er2ActionStatus);
+  er2ActionStatusRef.current = er2ActionStatus;
+  const er2HandleActionStatusRef = useRef(null);
+  const er2NotifyPilotOverrideRef = useRef(null);
+  const [boxIdleUs, setBoxIdleUs] = useState(1200);
+  const [boxManualYawDeg, setBoxManualYawDeg] = useState(0);
   const [trackClock, setTrackClock] = useState(() => Date.now());
 
   // 快捷指令
@@ -180,9 +258,13 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
     MSP_COMMANDS.MSP_RU_VIDEO_INFO,
   ]);
   const currentPollIndex = useRef(0);
+  const cmd31DrainCountRef = useRef(0);
   const pollTimerRef = useRef(null);
   const isPollingRef = useRef(false);
   const wsRef = useRef(null);
+  const yawThrottleTimerRef = useRef(null);
+  const lastYawSendTsRef = useRef(0);
+  const pendingYawValueRef = useRef(0);
 
   // 控制台日志
   const [logs, setLogs] = useState([]);
@@ -260,6 +342,7 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
     };
     const act = map[kind];
     if (!act) return;
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current(act.label);
     const ok = sendCmd31Payload(act.payload, act.label);
     if (ok && (kind === 'land' || kind === 'disarm')) {
       setTrackingOn(false);
@@ -269,6 +352,7 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
   }, [sendCmd31Payload]);
 
   const sendGimbalPwm = useCallback((pwm, nextLaser = laserOn) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('手动云台控制');
     const laserPwm = nextLaser ? LASER_ON_PWM : LASER_OFF_PWM;
     setGimbalPwm(pwm);
     setLaserOn(nextLaser);
@@ -277,6 +361,7 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
 
   // 跟踪开关
   const toggleTrack = useCallback((type) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current(`手动跟踪 (${type})`);
     if (type === 'yaw') {
       const next = !trackingOn;
       if (sendCmd31Payload(buildTrackPayload(next), next ? '开始偏航跟踪' : '停止偏航跟踪')) {
@@ -298,6 +383,7 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
   }, [flightFollowOn, rangeHoldOn, sendCmd31Payload, trackingOn]);
 
   const stopAllTracking = useCallback(() => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('停止所有跟踪');
     sendCmd31Payload(buildTrackPayload(false), '停止偏航跟踪');
     sendCmd31Payload(buildFlightFollowPayload(false), '停止平移跟踪');
     sendCmd31Payload(buildRangeHoldPayload(false), '关闭跟距模式');
@@ -308,14 +394,108 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
 
   // 位移与高度
   const sendPosHoriz = useCallback((x, y, label) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current(label || '手动水平位移');
     if (sendCmd31Payload(buildPosHorizPayload(x, y), label)) {
       setRangeHoldOn(false);
     }
   }, [sendCmd31Payload]);
 
   const sendPosVert = useCallback((alt, label) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current(label || '手动定高');
     sendCmd31Payload(buildPosVertPayload(alt), label || `定高 ${alt}cm`);
   }, [sendCmd31Payload]);
+
+  // 纯航向教学 PID 箱体模式控制 (0xE0 · box-yaw-track-v2)
+  const enableBoxMode = useCallback((customIdleUs = null) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('开启箱体模式');
+    const label = customIdleUs == null
+      ? '开启纯航向箱体模式 (默认怠速)'
+      : `开启纯航向箱体模式 (怠速 ${Math.max(BOX_IDLE_MIN_US, Math.min(BOX_IDLE_MAX_US, Math.round(customIdleUs)))}μs)`;
+    if (sendCmd31Payload(buildBoxEnablePayload(customIdleUs), label)) {
+      setTrackingOn(false);
+      setFlightFollowOn(false);
+      setRangeHoldOn(false);
+    }
+  }, [sendCmd31Payload]);
+
+  const disableBoxMode = useCallback(() => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('关闭箱体模式');
+    sendCmd31Payload(buildBoxDisablePayload(), '关闭箱体模式 (恢复基准PID)');
+  }, [sendCmd31Payload]);
+
+  const sendBoxManualYaw = useCallback((yawOffsetDeg, label) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('箱体手动航向');
+    const y = Math.max(-BOX_YAW_OFFSET_MAX_DEG, Math.min(BOX_YAW_OFFSET_MAX_DEG, Number(yawOffsetDeg) || 0));
+    setBoxManualYawDeg(y);
+    lastYawSendTsRef.current = Date.now();
+    sendCmd31Payload(
+      buildBoxManualYawPayload(y),
+      label || `箱体航向阶跃 Yaw=${formatSigned(y, 1)}° (E0 02)`
+    );
+  }, [sendCmd31Payload]);
+
+  const handleYawSliderChange = useCallback((rawVal) => {
+    if (er2NotifyPilotOverrideRef.current) er2NotifyPilotOverrideRef.current('箱体航向滑块');
+    const y = Math.max(-BOX_YAW_OFFSET_MAX_DEG, Math.min(BOX_YAW_OFFSET_MAX_DEG, Number(rawVal) || 0));
+    setBoxManualYawDeg(y);
+    pendingYawValueRef.current = y;
+    if (!isConnected) return;
+    const now = Date.now();
+    const elapsed = now - lastYawSendTsRef.current;
+    if (elapsed >= BOX_YAW_SLIDER_THROTTLE_MS) {
+      if (yawThrottleTimerRef.current) {
+        clearTimeout(yawThrottleTimerRef.current);
+        yawThrottleTimerRef.current = null;
+      }
+      lastYawSendTsRef.current = now;
+      sendCmd31Payload(buildBoxManualYawPayload(y), `箱体航向实时 Yaw=${formatSigned(y, 1)}° (E0 02)`);
+    } else if (!yawThrottleTimerRef.current) {
+      yawThrottleTimerRef.current = setTimeout(() => {
+        yawThrottleTimerRef.current = null;
+        const val = pendingYawValueRef.current;
+        lastYawSendTsRef.current = Date.now();
+        sendCmd31Payload(buildBoxManualYawPayload(val), `箱体航向实时 Yaw=${formatSigned(val, 1)}° (E0 02)`);
+      }, BOX_YAW_SLIDER_THROTTLE_MS - elapsed);
+    }
+  }, [isConnected, sendCmd31Payload]);
+
+  const flushYawSliderFinal = useCallback((rawVal) => {
+    if (yawThrottleTimerRef.current) {
+      clearTimeout(yawThrottleTimerRef.current);
+      yawThrottleTimerRef.current = null;
+    }
+    if (!isConnected) return;
+    const y = Math.max(-BOX_YAW_OFFSET_MAX_DEG, Math.min(BOX_YAW_OFFSET_MAX_DEG, Number(rawVal) || 0));
+    lastYawSendTsRef.current = Date.now();
+    sendCmd31Payload(buildBoxManualYawPayload(y), `箱体航向最终值 Yaw=${formatSigned(y, 1)}° (E0 02)`);
+  }, [isConnected, sendCmd31Payload]);
+
+  useEffect(() => {
+    return () => {
+      if (yawThrottleTimerRef.current) clearTimeout(yawThrottleTimerRef.current);
+    };
+  }, []);
+
+  const resumeBoxVisual = useCallback(() => {
+    setBoxManualYawDeg(0);
+    sendCmd31Payload(buildBoxResumeVisualPayload(), '箱体模式切回视觉航向跟踪 (E0 03)');
+  }, [sendCmd31Payload]);
+
+  // 目标 Track ID 点击锁定 / 解锁 (0xD6)
+  const selectTargetTrack = useCallback((trackId) => {
+    const id = Math.max(0, Math.min(65535, Math.round(Number(trackId) || 0)));
+    sendCmd31Payload(
+      buildSelectTargetPayload(id),
+      id > 0 ? `锁定目标 Track #${id} (D6 01)` : '解锁目标 Track ID (D6 00)'
+    );
+  }, [sendCmd31Payload]);
+
+  useEffect(() => {
+    if (registerSelectTargetHandler) {
+      registerSelectTargetHandler(selectTargetTrack);
+      return () => registerSelectTargetHandler(null);
+    }
+  }, [registerSelectTargetHandler, selectTargetTrack]);
 
   // 轮询调度
   const pollNext = useCallback(() => {
@@ -337,13 +517,26 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
     const decoded = decodeMSPPayload(frame.command, frame.payload);
     if (decoded) {
       if (frame.command === MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE) {
-        if (decoded.isTrackStatus) {
+        if (decoded.isEr2ActionStatus) {
+          const nextEr2 = { ...decoded, receivedAt: Date.now() };
+          setEr2ActionStatus(nextEr2);
+          if (er2HandleActionStatusRef.current) er2HandleActionStatusRef.current(nextEr2);
+        } else if (decoded.isTargetLockStatus) {
+          const nextLock = { ...decoded, receivedAt: Date.now() };
+          setTargetLock(nextLock);
+          if (onTargetLockUpdate) onTargetLockUpdate(nextLock);
+        } else if (decoded.isBoxModeStatus) {
+          setBoxStatus({ ...decoded, receivedAt: Date.now() });
+        } else if (decoded.isMotorStatus) {
+          setMotorStatus({ ...decoded, receivedAt: Date.now() });
+        } else if (decoded.isTrackStatus) {
           setTrackJudge({ ...decoded, receivedAt: Date.now() });
         } else if (decoded.isFlightTrackStatus) {
           setFlightJudge({ ...decoded, receivedAt: Date.now() });
         } else if (decoded.isRangeHoldStatus) {
           setRangeJudge({ ...decoded, receivedAt: Date.now() });
-        } else if (decoded.isYolo) {
+        } else if (decoded.isYolo || Array.isArray(decoded)) {
+          latestYoloRef.current = Array.isArray(decoded) ? decoded : [decoded];
           if (onYoloBoxUpdate) onYoloBoxUpdate(decoded);
         } else if (decoded.rawHex) {
           addLog(`机端CMD31 [${decoded.rawHex}]`, 'rx');
@@ -384,10 +577,20 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
 
     if (isPollingRef.current && frame.command === pollCycle.current[currentPollIndex.current]) {
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
-      currentPollIndex.current = (currentPollIndex.current + 1) % pollCycle.current.length;
+      // GClient 每次 CMD 31 轮询仅出队 1 帧；收到非空包时连续排空队列（最多 MAX_CMD31_DRAIN_BURST 帧），避免电机/YOLO/跟踪帧积压
+      if (
+        frame.command === MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE &&
+        frame.payloadSize > 0 &&
+        cmd31DrainCountRef.current < MAX_CMD31_DRAIN_BURST
+      ) {
+        cmd31DrainCountRef.current += 1;
+      } else {
+        cmd31DrainCountRef.current = 0;
+        currentPollIndex.current = (currentPollIndex.current + 1) % pollCycle.current.length;
+      }
       setTimeout(pollNext, 0);
     }
-  }, [addLog, onYoloBoxUpdate, pollNext]);
+  }, [addLog, onTargetLockUpdate, onTelemetryUpdate, onYoloBoxUpdate, pollNext]);
 
   const connect = useCallback(() => {
     if (wsRef.current) {
@@ -427,13 +630,75 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
   }, []);
 
   useEffect(() => {
-    if (isStreamActive) connect();
+    if (shouldConnect) connect();
     else disconnect();
     return () => disconnect();
-  }, [connect, disconnect, isStreamActive]);
+  }, [connect, disconnect, shouldConnect]);
+
+  // Gemini Robotics-ER 2 具身控制代理
+  const getTelemetrySnapshot = useCallback(() => {
+    const t = telemetryRef.current;
+    const lk = targetLockRef.current;
+    const act = er2ActionStatusRef.current;
+    const lastFrame = captureFrame ? captureFrame() : null;
+    return {
+      gcs_connected: isConnected,
+      armed: t.armed,
+      roll_deg: t.roll,
+      pitch_deg: t.pitch,
+      yaw_deg: t.yaw,
+      altitude_m: t.altitudeM,
+      vario_cms: t.varioCmS,
+      battery_v: t.batteryVoltage,
+      active_mode: lk?.activeModeName || 'NONE',
+      locked_track_id: lk?.selected ? lk.selectedTrackId : 0,
+      er2_action: act ? {
+        skill_id: act.skillId,
+        state: act.state,
+        low_agl_guard: act.lowAglGuard,
+        rem_x_cm: act.remXCm,
+        rem_y_cm: act.remYCm,
+        rem_z_cm: act.remZCm,
+        rem_yaw_deg: act.remYawDeg
+      } : null,
+      yolo_targets: (latestYoloRef.current || []).slice(0, 6).map((b) => ({
+        track_id: b.trackId,
+        class_id: b.classId,
+        conf: b.confidence,
+        box_px: [b.x1, b.y1, b.x2, b.y2]
+      })),
+      frameFlipped: Boolean(lastFrame?.flipped)
+    };
+  }, [captureFrame, isConnected]);
+
+  const er2Agent = useEr2Agent({
+    isConnected,
+    sendCmd31Payload,
+    captureFrame,
+    getTelemetrySnapshot,
+    onAnnotationUpdate: onEr2AnnotationUpdate
+  });
+
+  er2HandleActionStatusRef.current = er2Agent.handleActionStatus;
+  er2NotifyPilotOverrideRef.current = er2Agent.notifyPilotOverride;
+
+  useEffect(() => {
+    if (onEr2RunningChange) onEr2RunningChange(er2Agent.isRunning || er2Agent.liveConnected);
+  }, [er2Agent.isRunning, er2Agent.liveConnected, onEr2RunningChange]);
 
   // 状态解析
   const anyTrackActive = trackingOn || flightFollowOn || rangeHoldOn;
+  const boxFresh = Boolean(boxStatus && trackClock - boxStatus.receivedAt < BOX_STATUS_STALE_MS);
+  const isBoxModeOn = Boolean(boxFresh && boxStatus?.boxOn);
+  const targetLockFresh = Boolean(targetLock && trackClock - targetLock.receivedAt < TARGET_LOCK_STALE_MS);
+  const er2ActionFresh = Boolean(er2ActionStatus && trackClock - er2ActionStatus.receivedAt < ER2_ACTION_STALE_MS);
+  const lockedTrackId = targetLockFresh && targetLock?.selected ? targetLock.selectedTrackId : 0;
+  const targetLockHolding = Boolean(targetLockFresh && lockedTrackId > 0 && (targetLock?.holding || targetLock?.lostMs > 0));
+  const needsTargetLockPrompt = Boolean(
+    isConnected &&
+    lockedTrackId === 0 &&
+    (anyTrackActive || (isBoxModeOn && !boxStatus?.manualYawMode))
+  );
 
   return (
     <div className="msp-card modern-gcs">
@@ -442,8 +707,17 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
         <div className="topbar-left">
           <div className={`status-pill ${isConnected ? 'online' : 'offline'}`}>
             <span className="dot"></span>
-            {isConnected ? 'GCS 链路正常' : 'GCS 离线 (请开视频)'}
+            {isConnected ? 'GCS 链路正常' : 'GCS 离线'}
           </div>
+          {!isStreamActive && (
+            <button
+              type="button"
+              className={`action-pill gcs-connect-btn ${manualGcsConnect ? 'connected' : ''}`}
+              onClick={() => setManualGcsConnect(v => !v)}
+            >
+              {manualGcsConnect ? '断开 GCS' : '直连 GCS'}
+            </button>
+          )}
           <div className={`arm-status-pill ${telemetry.armed === 'ARMED' ? 'armed' : 'disarmed'}`}>
             {telemetry.armed === 'ARMED' ? '已解锁' : '已上锁'}
           </div>
@@ -475,6 +749,15 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
           >
             降落
           </button>
+          <button
+            type="button"
+            className="action-pill estop-btn"
+            onClick={() => er2Agent.triggerEStop(false)}
+            disabled={!isConnected && !er2Agent.isRunning && !er2Agent.liveConnected}
+            title="立即中断 AI 循环并下发 0xCF 01 急停悬停"
+          >
+            急停 (CF)
+          </button>
         </div>
       </div>
 
@@ -500,6 +783,57 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
         </div>
       </div>
 
+      {/* 实时电机输出监控卡片 (CMD 31 · 0xFD 0x04) */}
+      {(() => {
+        const motorFresh = Boolean(motorStatus && trackClock - motorStatus.receivedAt < MOTOR_STATUS_STALE_MS);
+        const motorChannels = motorStatus?.motors?.length ? motorStatus.motors : [null, null, null, null];
+        let motorBadgeText = '链路离线';
+        let motorBadgeClass = 'idle';
+        if (isConnected) {
+          if (!motorStatus) {
+            motorBadgeText = '等待回传…';
+            motorBadgeClass = 'idle';
+          } else if (!motorFresh) {
+            motorBadgeText = '回传中断';
+            motorBadgeClass = 'stale';
+          } else if (!motorStatus.valid) {
+            motorBadgeText = '数据无效';
+            motorBadgeClass = 'stale';
+          } else {
+            motorBadgeText = motorStatus.armed ? '实时回传 · 已解锁' : '实时回传 · 已上锁';
+            motorBadgeClass = motorStatus.armed ? 'armed' : 'active';
+          }
+        }
+
+        return (
+          <div className="motor-telemetry-card">
+            <div className="motor-telemetry-header">
+              <span className="motor-telemetry-title">实时电机输出 (CMD31 · 0xFD 0x04)</span>
+              <span className={`motor-badge ${motorBadgeClass}`}>{motorBadgeText}</span>
+            </div>
+            <div className="motor-grid">
+              {motorChannels.map((pwm, idx) => {
+                const isLiveValue = motorFresh && motorStatus?.valid && pwm != null;
+                const pct = isLiveValue ? pwmToPercent(pwm) : 0;
+                const levelCls = isLiveValue ? motorLevelClass(pwm, motorStatus.armed) : 'na';
+                return (
+                  <div key={idx} className={`motor-cell ${levelCls}`}>
+                    <div className="motor-cell-top">
+                      <span className="motor-name">M{idx + 1}</span>
+                      <span className="motor-pwm">{isLiveValue ? `${pwm} μs` : '—'}</span>
+                    </div>
+                    <div className="motor-bar-track">
+                      <div className={`motor-bar-fill ${levelCls}`} style={{ width: `${pct}%` }} />
+                    </div>
+                    <div className="motor-pct">{isLiveValue ? `${pct}%` : 'N/A'}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* 工作区标签切换导航 */}
       <div className="workspace-tabs">
         <button 
@@ -508,6 +842,20 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
           onClick={() => setActiveTab('tracking')}
         >
           AI 智能跟踪 {anyTrackActive && <span className="tab-dot-active"></span>}
+        </button>
+        <button 
+          type="button"
+          className={`tab-btn ${activeTab === 'er2' ? 'active' : ''}`}
+          onClick={() => setActiveTab('er2')}
+        >
+          AI 具身 (ER2) {(er2Agent.isRunning || er2Agent.liveConnected) && <span className="tab-dot-active er2-dot"></span>}
+        </button>
+        <button 
+          type="button"
+          className={`tab-btn ${activeTab === 'box' ? 'active' : ''}`}
+          onClick={() => setActiveTab('box')}
+        >
+          箱体模式 (E0) {isBoxModeOn && <span className="tab-dot-active box-dot"></span>}
         </button>
         <button 
           type="button"
@@ -525,9 +873,64 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
         </button>
       </div>
 
+      {/* 标签区 ER2: Gemini Robotics-ER 2 具身控制 */}
+      {activeTab === 'er2' && (
+        <div className="tab-pane er2-pane">
+          <Er2ControlPanel
+            agent={er2Agent}
+            isConnected={isConnected}
+            isStreamActive={Boolean(isStreamActive)}
+            er2ActionStatus={er2ActionStatus}
+            er2ActionFresh={er2ActionFresh}
+          />
+        </div>
+      )}
+
       {/* 标签区 1: AI 智能跟踪 */}
       {activeTab === 'tracking' && (
         <div className="tab-pane tracking-pane">
+          {/* 目标 Track ID 锁定状态提示条 (0xD6 / 0xFD 0x06) */}
+          <div className={`target-lock-banner ${lockedTrackId > 0 ? (targetLockHolding ? 'holding' : 'locked') : (needsTargetLockPrompt ? 'prompt' : 'idle')}`}>
+            <div className="target-lock-info">
+              {lockedTrackId > 0 ? (
+                targetLockHolding ? (
+                  <>
+                    <strong>⏳ 正在等待目标 #{lockedTrackId} 重现…</strong>
+                    <small>已丢失 {((targetLock?.lostMs || 0) / 1000).toFixed(1)}s（机端悬停保持，不跳锁其他目标）</small>
+                  </>
+                ) : (
+                  <>
+                    <strong>🔒 已锁定目标 #{lockedTrackId}</strong>
+                    <small>
+                      {targetLock?.visible ? '目标可见' : '等待当前帧匹配'}
+                      {targetLock?.activeCtrl ? ' · 闭环追踪控制中' : ' · 待开启跟踪模式'}
+                    </small>
+                  </>
+                )
+              ) : needsTargetLockPrompt ? (
+                <>
+                  <strong>⚠️ 请先点击画面目标框锁定 Track ID</strong>
+                  <small>机端已开启跟踪，需点击左侧视频中任一检测框锁定目标后才会闭环追踪</small>
+                </>
+              ) : (
+                <>
+                  <strong>未锁定追踪目标 (Track ID)</strong>
+                  <small>点击左侧视频画面中任意 0xFE 检测框即可锁定目标，再次点击取消锁定</small>
+                </>
+              )}
+            </div>
+            {lockedTrackId > 0 && (
+              <button
+                type="button"
+                className="btn-unlock-target"
+                onClick={() => selectTargetTrack(0)}
+                disabled={!isConnected}
+              >
+                解锁目标
+              </button>
+            )}
+          </div>
+
           <div className="track-controls-grid">
             {/* 跟踪模式选择 */}
             <div className="card-sub-block">
@@ -649,7 +1052,249 @@ export function MspDashboard({ onYoloBoxUpdate, onTelemetryUpdate, streamConnect
         </div>
       )}
 
-      {/* 标签区 2: 导航与云台 */}
+      {/* 标签区 2: 纯航向教学 PID 箱体模式 (0xE0 / 0xFD 0x05 v2) */}
+      {activeTab === 'box' && (
+        <div className="tab-pane box-pane">
+          {/* 联动 0xD6 目标锁定状态条 */}
+          <div className={`target-lock-banner ${lockedTrackId > 0 ? (targetLockHolding ? 'holding' : 'locked') : (isBoxModeOn && !boxStatus?.manualYawMode ? 'prompt' : 'idle')}`}>
+            <div className="target-lock-info">
+              {lockedTrackId > 0 ? (
+                targetLockHolding ? (
+                  <>
+                    <strong>⏳ 正在等待目标 #{lockedTrackId} 重现…</strong>
+                    <small>已丢失 {((targetLock?.lostMs || 0) / 1000).toFixed(1)}s（保持当前航向，绝不跳锁其他目标）</small>
+                  </>
+                ) : (
+                  <>
+                    <strong>🔒 已锁定目标 #{lockedTrackId}</strong>
+                    <small>
+                      {targetLock?.visible ? '视觉航向跟踪目标可见' : '等待当前帧匹配'}
+                      {boxFresh && boxStatus?.manualYawMode ? ' · 当前为手动航向阶跃模式' : ''}
+                    </small>
+                  </>
+                )
+              ) : isBoxModeOn && !boxStatus?.manualYawMode ? (
+                <>
+                  <strong>⚠️ 请先点击左侧视频目标框锁定 Track ID</strong>
+                  <small>视觉纯航向模式未锁定目标时保持初始航向；也可下方手动下发航向阶跃 (E0 02)</small>
+                </>
+              ) : (
+                <>
+                  <strong>纯航向箱体模式（Roll = 0° · Pitch = 0° 水平锁死）</strong>
+                  <small>点击左侧视频 0xFE 检测框锁定 #Track ID 即可纯航向跟随，或使用下方单轴阶跃教学</small>
+                </>
+              )}
+            </div>
+            {lockedTrackId > 0 && (
+              <button
+                type="button"
+                className="btn-unlock-target"
+                onClick={() => selectTargetTrack(0)}
+                disabled={!isConnected}
+              >
+                解锁目标
+              </button>
+            )}
+          </div>
+
+          {/* 箱体模式总控与怠速油门 */}
+          <div className="card-sub-block">
+            <div className="sub-title-row">
+              <span>纯航向箱体模式 (Roll/Pitch=0° · I=0 · P×1.3 · D×1.25)</span>
+              <span className={`motor-badge ${!isConnected ? 'idle' : !boxStatus ? 'idle' : !boxFresh ? 'stale' : boxStatus.boxOn ? 'armed' : 'active'}`}>
+                {!isConnected
+                  ? '链路离线'
+                  : !boxStatus
+                    ? '等待 0xFD 0x05…'
+                    : !boxFresh
+                      ? '回传中断'
+                      : boxStatus.boxOn
+                        ? `纯航向运行中 · ${boxStatus.manualYawMode ? '手动阶跃' : '视觉航向'}`
+                        : '箱体模式已关闭'}
+              </span>
+            </div>
+
+            <div className="box-idle-row">
+              <div className="inline-step">
+                <span>怠速油门</span>
+                <input
+                  type="number"
+                  value={boxIdleUs}
+                  onChange={e => setBoxIdleUs(Number(e.target.value) || 1200)}
+                  onBlur={() => {
+                    const clamped = Math.max(BOX_IDLE_MIN_US, Math.min(BOX_IDLE_MAX_US, Math.round(boxIdleUs || 1200)));
+                    setBoxIdleUs(clamped);
+                    if (isConnected && isBoxModeOn) enableBoxMode(clamped);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      const clamped = Math.max(BOX_IDLE_MIN_US, Math.min(BOX_IDLE_MAX_US, Math.round(boxIdleUs || 1200)));
+                      setBoxIdleUs(clamped);
+                      if (isConnected && isBoxModeOn) enableBoxMode(clamped);
+                    }
+                  }}
+                  min={BOX_IDLE_MIN_US}
+                  max={BOX_IDLE_MAX_US}
+                  step={10}
+                />
+                <span>μs (上限 1450)</span>
+              </div>
+              <div className="box-preset-chips">
+                {BOX_IDLE_PRESETS.map(us => (
+                  <button
+                    key={us}
+                    type="button"
+                    className={`gimbal-chip ${boxIdleUs === us ? 'active' : ''}`}
+                    onClick={() => {
+                      setBoxIdleUs(us);
+                      if (isConnected && isBoxModeOn) enableBoxMode(us);
+                    }}
+                  >
+                    {us}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="box-action-row">
+              <button
+                type="button"
+                className={`track-mode-btn ${isBoxModeOn ? 'active' : ''}`}
+                onClick={() => enableBoxMode(boxIdleUs)}
+                disabled={!isConnected}
+              >
+                <div className="text-wrap">
+                  <strong>开启纯航向箱体 ({Math.max(BOX_IDLE_MIN_US, Math.min(BOX_IDLE_MAX_US, Math.round(boxIdleUs)))}μs)</strong>
+                  <small>携带当前油门发 E0 01 &lt;u16&gt; · 视觉航向跟踪</small>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="track-mode-btn stop-all"
+                onClick={disableBoxMode}
+                disabled={!isConnected}
+              >
+                <div className="text-wrap">
+                  <strong>关闭并恢复 PID (E0 00)</strong>
+                  <small>还原 APSconfig 基准姿态 PID</small>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {/* 单轴手动航向阶跃教学控制与视觉切换 */}
+          <div className="card-sub-block">
+            <div className="sub-title-row">
+              <span>单轴航向阶跃控制 (Yaw 相对偏移 · ±90° · Roll/Pitch=0°)</span>
+              <button
+                type="button"
+                className="btn-small-send"
+                onClick={resumeBoxVisual}
+                disabled={!isConnected}
+              >
+                切回视觉航向跟踪 (E0 03)
+              </button>
+            </div>
+
+            <div className="box-sliders-grid">
+              <label className="box-slider-row">
+                <div className="box-slider-head">
+                  <span>手动航向偏移 Yaw Offset（拖动实时下发 E0 02）</span>
+                  <strong>{formatSigned(boxManualYawDeg, 1)}°</strong>
+                </div>
+                <input
+                  type="range"
+                  min={-BOX_YAW_OFFSET_MAX_DEG}
+                  max={BOX_YAW_OFFSET_MAX_DEG}
+                  step={1}
+                  value={boxManualYawDeg}
+                  onChange={e => handleYawSliderChange(e.target.value)}
+                  onMouseUp={e => flushYawSliderFinal(e.currentTarget.value)}
+                  onTouchEnd={e => flushYawSliderFinal(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+
+            <div className="box-xy-quick-row">
+              {BOX_YAW_STEP_PRESETS.map(deg => (
+                <button
+                  key={deg}
+                  type="button"
+                  className="alt-chip"
+                  disabled={!isConnected}
+                  onClick={() => sendBoxManualYaw(deg, deg === 0 ? '箱体航向回中 0° (E0 02)' : `箱体航向阶跃 ${formatSigned(deg)}° (E0 02)`)}
+                >
+                  {deg === 0 ? '0° 回中' : `${formatSigned(deg)}°`}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn-small-send"
+                disabled={!isConnected}
+                onClick={() => sendBoxManualYaw(boxManualYawDeg)}
+              >
+                下发航向阶跃 (E0 02)
+              </button>
+            </div>
+          </div>
+
+          {/* 0xFD 0x05 (v2) 纯航向实时回传监控 */}
+          <div className="track-feedback-card">
+            <div className="feedback-header">
+              <span>纯航向箱体实时回传 (CMD31 · 0xFD 0x05 v2)</span>
+              <span className={`status-indicator ${boxFresh && boxStatus?.pidApplied ? 'active' : 'idle'}`}>
+                {boxFresh && boxStatus
+                  ? `${boxStatus.pidApplied ? '箱体 PID 已生效' : '基准 PID'} · ${boxStatus.armed ? '已解锁' : '已上锁'}`
+                  : '等待回传…'}
+              </span>
+            </div>
+
+            <div className="feedback-grid">
+              <div className="feedback-cell">
+                <span className="label">航向角 Yaw (目标 / 实际)</span>
+                <span className="val">
+                  {boxFresh && boxStatus && boxStatus.yawOnly
+                    ? `${formatSigned(boxStatus.targetYawDeg, 1)}° / ${formatSigned(boxStatus.actualYawDeg, 1)}°`
+                    : '—'}
+                </span>
+                <small className="sub-val">
+                  {boxFresh && boxStatus && boxStatus.yawOnly
+                    ? `航向误差 ${formatSigned(boxStatus.yawErrDeg, 1)}°`
+                    : '—'}
+                </small>
+              </div>
+
+              <div className="feedback-cell">
+                <span className="label">偏航角速度 (指令 / 实际)</span>
+                <span className="val">
+                  {boxFresh && boxStatus && boxStatus.yawOnly
+                    ? `${formatSigned(boxStatus.yawRateCmdDps, 1)} / ${formatSigned(boxStatus.actualYawRateDps, 1)} °/s`
+                    : '—'}
+                </span>
+                <small className="sub-val">Roll = 0.0° · Pitch = 0.0°</small>
+              </div>
+
+              <div className="feedback-cell">
+                <span className="label">CBTR 怠速 / 水平像素误差</span>
+                <span className="val">
+                  {boxFresh && boxStatus ? `${boxStatus.idleThrottleUs} μs` : '—'}
+                </span>
+                <small className="sub-val">
+                  {boxFresh && boxStatus
+                    ? (boxStatus.manualYawMode
+                      ? '当前：手动航向阶跃模式'
+                      : boxStatus.hasVisualTarget
+                        ? `目标水平误差 err_x: ${formatSigned(boxStatus.errXPx)} px`
+                        : '视觉无目标（保持航向）')
+                    : '—'}
+                </small>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 标签区 3: 导航与云台 */}
       {activeTab === 'flight' && (
         <div className="tab-pane flight-pane">
           <div className="flight-grid-layout">

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import { VideoPlayer } from './components/VideoPlayer';
 import { MspDashboard } from './components/MspDashboard';
 import { GcsMapView } from './components/GcsMapView';
@@ -7,6 +7,25 @@ import './App.css';
 function App() {
   const [currentPage, setCurrentPage] = useState('flight'); // 'flight' | 'map'
   const [yoloBox, setYoloBox] = useState(null);
+  const [targetLockStatus, setTargetLockStatus] = useState(null);
+  const [er2Annotations, setEr2Annotations] = useState(null);
+  const [er2Running, setEr2Running] = useState(false);
+  const selectTargetHandlerRef = useRef(null);
+  const frameCaptureHandlerRef = useRef(null);
+  const registerSelectTargetHandler = useCallback((fn) => {
+    selectTargetHandlerRef.current = fn;
+  }, []);
+  const handleSelectTargetTrack = useCallback((trackId) => {
+    if (selectTargetHandlerRef.current) {
+      selectTargetHandlerRef.current(trackId);
+    }
+  }, []);
+  const registerFrameCaptureHandler = useCallback((fn) => {
+    frameCaptureHandlerRef.current = fn;
+  }, []);
+  const captureFrame = useCallback((opts) => {
+    return frameCaptureHandlerRef.current ? frameCaptureHandlerRef.current(opts) : null;
+  }, []);
   const [streamConnected, setStreamConnected] = useState(false);
   const [deviceIp, setDeviceIp] = useState('192.168.223.1');
   const [telemetry, setTelemetry] = useState({
@@ -71,7 +90,12 @@ function App() {
           <div className="tester-grid">
             <div className="grid-col video-section">
               <VideoPlayer 
-                yoloBox={yoloBox} 
+                yoloBox={yoloBox}
+                targetLockStatus={targetLockStatus}
+                onSelectTargetTrack={handleSelectTargetTrack}
+                registerFrameCaptureHandler={registerFrameCaptureHandler}
+                er2Annotations={er2Annotations}
+                er2Running={er2Running}
                 onStreamConnected={setStreamConnected} 
                 deviceIp={deviceIp}
                 onChangeDeviceIp={setDeviceIp}
@@ -80,8 +104,13 @@ function App() {
             
             <div className="grid-col dashboard-section">
               <MspDashboard 
-                onYoloBoxUpdate={setYoloBox} 
+                onYoloBoxUpdate={setYoloBox}
+                onTargetLockUpdate={setTargetLockStatus}
+                registerSelectTargetHandler={registerSelectTargetHandler}
                 onTelemetryUpdate={setTelemetry}
+                captureFrame={captureFrame}
+                onEr2AnnotationUpdate={setEr2Annotations}
+                onEr2RunningChange={setEr2Running}
                 streamConnected={streamConnected} 
                 deviceIp={deviceIp}
               />

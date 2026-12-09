@@ -1,8 +1,52 @@
 import React, { useEffect, useRef, useState } from 'react';
 import './VideoPlayer.css';
 
+// 高对比度多目标 Track ID 调色板（相邻 ID 色相差最大，保证视频画面上清晰可辨）
+const TRACK_COLOR_PALETTE = [
+  { stroke: '#10b981', fill: 'rgba(16, 185, 129, 0.88)', text: '#ffffff' },  // Emerald
+  { stroke: '#38bdf8', fill: 'rgba(14, 165, 233, 0.88)', text: '#ffffff' },  // Sky
+  { stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.90)', text: '#0f172a' },  // Amber
+  { stroke: '#f43f5e', fill: 'rgba(244, 63, 94, 0.88)', text: '#ffffff' },   // Rose
+  { stroke: '#a855f7', fill: 'rgba(168, 85, 247, 0.88)', text: '#ffffff' },  // Purple
+  { stroke: '#22d3ee', fill: 'rgba(6, 182, 212, 0.90)', text: '#0f172a' },   // Cyan
+  { stroke: '#fb923c', fill: 'rgba(249, 115, 22, 0.90)', text: '#0f172a' },  // Orange
+  { stroke: '#ec4899', fill: 'rgba(236, 72, 153, 0.88)', text: '#ffffff' },  // Pink
+  { stroke: '#84cc16', fill: 'rgba(132, 204, 22, 0.90)', text: '#0f172a' },  // Lime
+  { stroke: '#6366f1', fill: 'rgba(99, 102, 241, 0.88)', text: '#ffffff' },  // Indigo
+  { stroke: '#14b8a6', fill: 'rgba(20, 184, 166, 0.88)', text: '#ffffff' },  // Teal
+  { stroke: '#eab308', fill: 'rgba(234, 179, 8, 0.92)', text: '#0f172a' },   // Yellow
+];
+
+const getTrackColor = (tid) => {
+  const num = Number(tid);
+  if (Number.isFinite(num)) {
+    const idx = Math.abs(Math.trunc(num));
+    if (idx < TRACK_COLOR_PALETTE.length) {
+      return TRACK_COLOR_PALETTE[idx];
+    }
+    const hue = Math.round((idx * 137.508) % 360);
+    const isLightHue = hue >= 45 && hue <= 185;
+    return {
+      stroke: `hsl(${hue}, 88%, 55%)`,
+      fill: `hsla(${hue}, 85%, 48%, 0.88)`,
+      text: isLightHue ? '#0f172a' : '#ffffff'
+    };
+  }
+  let hash = 0;
+  const s = String(tid ?? '0');
+  for (let i = 0; i < s.length; i++) {
+    hash = ((hash << 5) - hash + s.charCodeAt(i)) | 0;
+  }
+  return TRACK_COLOR_PALETTE[Math.abs(hash) % TRACK_COLOR_PALETTE.length];
+};
+
 export function VideoPlayer({ 
-  yoloBox, 
+  yoloBox,
+  targetLockStatus,
+  onSelectTargetTrack,
+  registerFrameCaptureHandler,
+  er2Annotations,
+  er2Running,
   onStreamConnected, 
   onRtspConnected, // for backwards compatibility
   deviceIp, 
@@ -11,6 +55,9 @@ export function VideoPlayer({
   const containerRef = useRef(null);
   const videoRef = useRef(null);
   const overlayRef = useRef(null);
+  const captureCanvasRef = useRef(null);
+  const er2AnnotationsRef = useRef(er2Annotations);
+  er2AnnotationsRef.current = er2Annotations;
   const pcRef = useRef(null);
   const wsRef = useRef(null);
   const pipVideoRef = useRef(null);
@@ -44,7 +91,7 @@ export function VideoPlayer({
   }, []);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isFlipped, setIsFlipped] = useState(true); // Default to true (corrects upside down camera mount)
+  const [isFlipped, setIsFlipped] = useState(false); // 默认正立 (0°)：机端图传与 0xFE 检测框均为正立坐标系
   const isFlippedRef = useRef(isFlipped);
   isFlippedRef.current = isFlipped;
   const [isWindowFullscreen, setIsWindowFullscreen] = useState(false);
@@ -547,6 +594,10 @@ export function VideoPlayer({
 
   // Target cache to prevent flickering and support multiple persistent targets
   const targetsRef = useRef(new Map());
+  const renderedBoxesRef = useRef([]);
+  const targetLockStatusRef = useRef(targetLockStatus);
+  targetLockStatusRef.current = targetLockStatus;
+  const [hoveringBox, setHoveringBox] = useState(false);
   const animFrameRef = useRef(null);
   // 机端 YOLO 会把椅子等其它类一起画上来。默认只留 COCO person（class_id 0）。
   const [personOnly, setPersonOnly] = useState(true);
@@ -637,6 +688,11 @@ export function VideoPlayer({
           let activeCount = 0;
           // 浏览器「框人」开着时只用本地模型的框。机端框继续清过期缓存，但不再画出来。
           const drawAircraftBoxes = true;
+          const lockState = targetLockStatusRef.current;
+          const lockFresh = Boolean(lockState && now - lockState.receivedAt < 1200);
+          const lockedId = lockFresh && lockState.selected ? lockState.selectedTrackId : 0;
+          const drawList = [];
+
           targetsRef.current.forEach((box, key) => {
             const age = now - box.lastSeen;
             if (age > MAX_AGE_MS) {
@@ -652,60 +708,172 @@ export function VideoPlayer({
             activeCount++;
 
             const { x1, y1, x2, y2, trackId, classId, id, targetId, confidence } = box;
-            
+
             // Normalize in case coordinates are inverted or out of order
             const minX = Math.min(x1, x2);
             const maxX = Math.max(x1, x2);
             const minY = Math.min(y1, y2);
             const maxY = Math.max(y1, y2);
 
-            // Coordinate mapping (as per original architecture):
-            // The YOLO algorithm on the drone already outputs coordinates that are right-side up.
-            // When isFlipped is true (default): <video> is rotated 180° by CSS to correct the upside-down camera feed into a normal right-side-up view.
-            // Thus, the right-side-up YOLO coordinates align directly: (minX, minY).
-            // When isFlipped is false: raw uncorrected upside-down video is shown, so coordinates are rotated 180°: (overlay.width - maxX, overlay.height - maxY).
-            const drawX1 = !isFlipped ? (overlay.width - maxX) : minX;
-            const drawX2 = !isFlipped ? (overlay.width - minX) : maxX;
-            const drawY1 = !isFlipped ? (overlay.height - maxY) : minY;
-            const drawY2 = !isFlipped ? (overlay.height - minY) : maxY;
+            // Coordinate mapping:
+            // Both the aircraft video stream (rotate 0, mirror 0) and 0xFE YOLO boxes share the same upright (0°) coordinate system.
+            // - When isFlipped is false (default): <video> is 0° upright, draw (minX, minY)..(maxX, maxY) directly.
+            // - When isFlipped is true: <video> is rotated 180° by CSS/PiP, so transform box coords 180° while keeping label text upright.
+            const drawX1 = isFlipped ? (overlay.width - maxX) : minX;
+            const drawX2 = isFlipped ? (overlay.width - minX) : maxX;
+            const drawY1 = isFlipped ? (overlay.height - maxY) : minY;
+            const drawY2 = isFlipped ? (overlay.height - minY) : maxY;
 
             const boxWidth = Math.max(0, drawX2 - drawX1);
             const boxHeight = Math.max(0, drawY2 - drawY1);
+            const tid = trackId !== undefined ? trackId : (targetId !== undefined ? targetId : (id !== undefined ? id : 1));
+            const cid = classId !== undefined ? classId : 0;
+            const conf = confidence !== undefined ? (confidence > 1 ? confidence : Math.round(confidence * 100)) : 0;
+            const isLocked = lockedId > 0 && Number(tid) === Number(lockedId);
 
+            drawList.push({
+              tid: Number(tid),
+              cid,
+              conf,
+              age,
+              drawX1,
+              drawY1,
+              drawX2,
+              drawY2,
+              boxWidth,
+              boxHeight,
+              area: boxWidth * boxHeight,
+              isLocked
+            });
+          });
+
+          // 先画未锁定框，最后画已锁定框，确保锁定目标始终在最上层
+          drawList.sort((a, b) => Number(a.isLocked) - Number(b.isLocked));
+          renderedBoxesRef.current = drawList;
+
+          drawList.forEach((item) => {
+            const { tid, cid, conf, age, drawX1, drawY1, drawX2, drawY2, boxWidth, boxHeight, isLocked } = item;
             // Smooth fading opacity: 100% solid for the first 500ms, smooth fade-out from 500ms to 1000ms
-            const opacity = age <= 500 ? 1 : Math.max(0.2, 1 - (age - 500) / 500);
+            const baseOpacity = age <= 500 ? 1 : Math.max(0.2, 1 - (age - 500) / 500);
+            const opacity = (!isLocked && lockedId > 0) ? baseOpacity * 0.65 : baseOpacity;
+            const trackColor = getTrackColor(tid);
+
+            const text = isLocked
+              ? `🔒 锁定 #${tid} (${conf}%)`
+              : (cid === 0 ? `人 #${tid} (${conf}%)` : `Class ${cid} #${tid} (${conf}%)`);
 
             ctx.save();
             ctx.globalAlpha = opacity;
 
-            // Draw bounding box rectangle
-            ctx.strokeStyle = '#10b981'; // Emerald-500
-            ctx.lineWidth = 3;
-            ctx.strokeRect(drawX1, drawY1, boxWidth, boxHeight);
+            if (isLocked) {
+              // 高亮金色/橙红加粗边框 + 发光描边 + 四角瞄准括号
+              ctx.shadowColor = 'rgba(245, 158, 11, 0.9)';
+              ctx.shadowBlur = 12;
+              ctx.strokeStyle = '#fbbf24';
+              ctx.lineWidth = 4.5;
+              ctx.strokeRect(drawX1, drawY1, boxWidth, boxHeight);
+              ctx.shadowBlur = 0;
 
-            // Draw label banner background
-            const tid = trackId !== undefined ? trackId : (targetId !== undefined ? targetId : (id !== undefined ? id : 1));
-            const cid = classId !== undefined ? classId : 0;
-            const conf = confidence !== undefined ? (confidence > 1 ? confidence : Math.round(confidence * 100)) : 0;
-            const text = cid === 0 ? `人 #${tid} (${conf}%)` : `Class ${cid} #${tid} (${conf}%)`;
+              const corner = Math.max(10, Math.min(24, Math.min(boxWidth, boxHeight) * 0.22));
+              ctx.strokeStyle = '#ff6b00';
+              ctx.lineWidth = 5;
+              ctx.beginPath();
+              // Top-left
+              ctx.moveTo(drawX1, drawY1 + corner); ctx.lineTo(drawX1, drawY1); ctx.lineTo(drawX1 + corner, drawY1);
+              // Top-right
+              ctx.moveTo(drawX2 - corner, drawY1); ctx.lineTo(drawX2, drawY1); ctx.lineTo(drawX2, drawY1 + corner);
+              // Bottom-left
+              ctx.moveTo(drawX1, drawY2 - corner); ctx.lineTo(drawX1, drawY2); ctx.lineTo(drawX1 + corner, drawY2);
+              // Bottom-right
+              ctx.moveTo(drawX2 - corner, drawY2); ctx.lineTo(drawX2, drawY2); ctx.lineTo(drawX2, drawY2 - corner);
+              ctx.stroke();
+            } else {
+              // Draw bounding box rectangle
+              ctx.strokeStyle = trackColor.stroke;
+              ctx.lineWidth = 3;
+              ctx.strokeRect(drawX1, drawY1, boxWidth, boxHeight);
+            }
 
-            ctx.font = 'bold 12px monospace';
+            ctx.font = isLocked ? 'bold 13px monospace' : 'bold 12px monospace';
             const textWidth = ctx.measureText(text).width;
-            const bannerHeight = 20;
+            const bannerHeight = isLocked ? 22 : 20;
             const bannerY = Math.max(0, drawY1 - bannerHeight);
 
             // Label background
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.85)';
-            ctx.fillRect(drawX1, bannerY, textWidth + 10, bannerHeight);
+            ctx.fillStyle = isLocked ? 'rgba(234, 88, 12, 0.95)' : trackColor.fill;
+            ctx.fillRect(drawX1, bannerY, textWidth + 12, bannerHeight);
 
             // Label text
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText(text, drawX1 + 5, bannerY + 14);
+            ctx.fillStyle = isLocked ? '#ffffff' : trackColor.text;
+            ctx.fillText(text, drawX1 + 6, bannerY + (isLocked ? 15 : 14));
 
             ctx.restore();
           });
 
-          
+          // 绘制 Gemini Robotics-ER 2 空间推理锚点 (point 十字准星 / box_2d 虚线框)
+          const er2Ann = er2AnnotationsRef.current;
+          if (er2Ann && (!er2Ann.updatedAt || now - er2Ann.updatedAt < 15000)) {
+            const annAlpha = er2Ann.updatedAt && now - er2Ann.updatedAt > 12000
+              ? Math.max(0.2, 1 - (now - er2Ann.updatedAt - 12000) / 3000)
+              : 1;
+            ctx.save();
+            ctx.globalAlpha = annAlpha;
+
+            for (const b of (er2Ann.boxes || [])) {
+              if (!Array.isArray(b.box_2d) || b.box_2d.length < 4) continue;
+              const [ymin, xmin, ymax, xmax] = b.box_2d;
+              const bx1 = (Math.max(0, Math.min(1000, xmin)) / 1000) * overlay.width;
+              const by1 = (Math.max(0, Math.min(1000, ymin)) / 1000) * overlay.height;
+              const bx2 = (Math.max(0, Math.min(1000, xmax)) / 1000) * overlay.width;
+              const by2 = (Math.max(0, Math.min(1000, ymax)) / 1000) * overlay.height;
+              ctx.setLineDash([8, 5]);
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 3;
+              ctx.strokeRect(bx1, by1, Math.max(0, bx2 - bx1), Math.max(0, by2 - by1));
+              ctx.setLineDash([]);
+              if (b.label) {
+                ctx.font = 'bold 12px monospace';
+                const lbl = `🤖 ${b.label}`;
+                const lw = ctx.measureText(lbl).width;
+                ctx.fillStyle = 'rgba(14, 165, 233, 0.9)';
+                ctx.fillRect(bx1, Math.max(0, by1 - 20), lw + 10, 20);
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText(lbl, bx1 + 5, Math.max(14, by1 - 6));
+              }
+            }
+
+            for (const pt of (er2Ann.points || [])) {
+              if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+              const px = (Math.max(0, Math.min(1000, pt.x)) / 1000) * overlay.width;
+              const py = (Math.max(0, Math.min(1000, pt.y)) / 1000) * overlay.height;
+              ctx.strokeStyle = '#c084fc';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.arc(px, py, 14, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.moveTo(px - 20, py); ctx.lineTo(px + 20, py);
+              ctx.moveTo(px, py - 20); ctx.lineTo(px, py + 20);
+              ctx.stroke();
+              ctx.fillStyle = '#38bdf8';
+              ctx.beginPath();
+              ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+              ctx.fill();
+              if (pt.label) {
+                ctx.font = 'bold 12px monospace';
+                const lbl = `◎ ${pt.label}`;
+                const lw = ctx.measureText(lbl).width;
+                const lx = Math.min(overlay.width - lw - 12, Math.max(4, px + 16));
+                const ly = Math.max(22, py - 10);
+                ctx.fillStyle = 'rgba(126, 34, 206, 0.92)';
+                ctx.fillRect(lx, ly - 16, lw + 10, 20);
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText(lbl, lx + 5, ly - 2);
+              }
+            }
+
+            ctx.restore();
+          }
 
           setTargetCount(activeCount);
         }
@@ -722,6 +890,51 @@ export function VideoPlayer({
     };
   }, [isPlaying, isFlipped]);
 
+  // Register low-overhead offscreen 768x432 JPEG frame capture for Gemini Robotics-ER 2
+  useEffect(() => {
+    if (!registerFrameCaptureHandler) return;
+    const captureJpegFrame = ({ width = 768, height = 432, quality = 0.72 } = {}) => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        return null;
+      }
+      let canvas = captureCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        captureCanvasRef.current = canvas;
+      }
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return null;
+
+      ctx.save();
+      if (isFlippedRef.current) {
+        ctx.translate(width, height);
+        ctx.rotate(Math.PI);
+      }
+      ctx.drawImage(video, 0, 0, width, height);
+      ctx.restore();
+
+      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return null;
+      return {
+        base64: dataUrl.slice(commaIdx + 1),
+        mimeType: 'image/jpeg',
+        width,
+        height,
+        flipped: Boolean(isFlippedRef.current),
+        ts: Date.now()
+      };
+    };
+
+    registerFrameCaptureHandler(captureJpegFrame);
+    return () => registerFrameCaptureHandler(null);
+  }, [registerFrameCaptureHandler]);
+
   // Notify parent component when stream status changes
   useEffect(() => {
     if (onStreamConnected) onStreamConnected(isPlaying);
@@ -733,6 +946,63 @@ export function VideoPlayer({
       handleStopStream();
     };
   }, []);
+
+  // Convert pointer event on object-fit:contain overlay canvas into internal video pixel coordinates
+  const findBoxAtPointer = (e) => {
+    const overlay = overlayRef.current;
+    if (!overlay || overlay.width <= 0 || overlay.height <= 0) return null;
+    const rect = overlay.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const scale = Math.min(rect.width / overlay.width, rect.height / overlay.height);
+    const drawnW = overlay.width * scale;
+    const drawnH = overlay.height * scale;
+    const offsetX = (rect.width - drawnW) / 2;
+    const offsetY = (rect.height - drawnH) / 2;
+    const canvasX = (e.clientX - rect.left - offsetX) / scale;
+    const canvasY = (e.clientY - rect.top - offsetY) / scale;
+
+    if (canvasX < 0 || canvasY < 0 || canvasX > overlay.width || canvasY > overlay.height) {
+      return null;
+    }
+
+    const PAD = 6;
+    let best = null;
+    for (const box of renderedBoxesRef.current) {
+      if (
+        canvasX >= box.drawX1 - PAD &&
+        canvasX <= box.drawX2 + PAD &&
+        canvasY >= box.drawY1 - PAD &&
+        canvasY <= box.drawY2 + PAD
+      ) {
+        if (!best || box.area < best.area) {
+          best = box;
+        }
+      }
+    }
+    return best;
+  };
+
+  const handleOverlayMouseMove = (e) => {
+    const hit = findBoxAtPointer(e);
+    const nextHover = Boolean(hit);
+    if (nextHover !== hoveringBox) setHoveringBox(nextHover);
+  };
+
+  const handleOverlayClick = (e) => {
+    if (!onSelectTargetTrack) return;
+    const hit = findBoxAtPointer(e);
+    if (!hit || !hit.tid) return;
+    const curLocked = targetLockStatus?.selected ? Number(targetLockStatus.selectedTrackId) : 0;
+    if (curLocked > 0 && Number(hit.tid) === curLocked) {
+      onSelectTargetTrack(0);
+    } else {
+      onSelectTargetTrack(hit.tid);
+    }
+  };
+
+  const activeLockedId = targetLockStatus?.selected ? Number(targetLockStatus.selectedTrackId) : 0;
+  const activeLockHolding = Boolean(activeLockedId > 0 && (targetLockStatus?.holding || (targetLockStatus?.lostMs || 0) > 0));
 
   return (
     <div className={`video-card ${isWindowFullscreen ? 'window-fullscreen' : ''}`}>
@@ -747,6 +1017,14 @@ export function VideoPlayer({
           )}
           {isPlaying && targetCount > 0 && (
             <span className="status-badge target-badge">{targetCount} Target{targetCount > 1 ? 's' : ''}</span>
+          )}
+          {activeLockedId > 0 && (
+            <span className={`status-badge lock-badge ${activeLockHolding ? 'holding' : ''}`}>
+              {activeLockHolding ? `⏳ 等待 #${activeLockedId}` : `🔒 #${activeLockedId}`}
+            </span>
+          )}
+          {er2Running && (
+            <span className="status-badge er2-badge">🤖 ER2 执行中</span>
           )}
           <span className={`status-badge ${status.toLowerCase()}`}>{status}</span>
         </div>
@@ -775,9 +1053,9 @@ export function VideoPlayer({
             type="button"
             className={`btn ${isFlipped ? 'btn-warning' : 'btn-secondary'}`}
             onClick={() => setIsFlipped(!isFlipped)}
-            title="切换画面垂直翻转 (修正倒装摄像头)"
+            title="切换画面与检测框同步旋转 180°"
           >
-            {isFlipped ? '画面正常' : '上下翻转'}
+            {isFlipped ? '已翻转 180°' : '翻转 180°'}
           </button>
           <button 
             type="button"
@@ -889,7 +1167,31 @@ export function VideoPlayer({
           }}
         />
         {isPlaying && (
-          <canvas ref={overlayRef} className="yolo-overlay-canvas"></canvas>
+          <canvas
+            ref={overlayRef}
+            className={`yolo-overlay-canvas ${hoveringBox ? 'box-hover' : ''}`}
+            onClick={handleOverlayClick}
+            onMouseMove={handleOverlayMouseMove}
+            onMouseLeave={() => setHoveringBox(false)}
+          ></canvas>
+        )}
+        {isPlaying && activeLockedId > 0 && (
+          <div className={`video-lock-hud ${activeLockHolding ? 'holding' : ''}`}>
+            <span>
+              {activeLockHolding
+                ? `⏳ 正在等待目标 #${activeLockedId} 重现… (${((targetLockStatus?.lostMs || 0) / 1000).toFixed(1)}s)`
+                : `🔒 已锁定目标 #${activeLockedId}（再次点击框或点右侧解锁）`}
+            </span>
+            {onSelectTargetTrack && (
+              <button
+                type="button"
+                className="video-lock-clear-btn"
+                onClick={() => onSelectTargetTrack(0)}
+              >
+                解锁
+              </button>
+            )}
+          </div>
         )}
         {!isPlaying && (
           <div className="canvas-placeholder"></div>

@@ -38,9 +38,10 @@
 | `0xD1`（恰好 2B） | TRACK | `D1` + `action`（1B） | `01` 开始偏航跟踪，`00` 停止 |
 | `0xD3`（恰好 2B） | FLIGHT_FOLLOW | `D3` + `action`（1B） | `01` 开始平移跟踪，`00` 停止 |
 | `0xD4`（恰好 2B） | RANGE_HOLD | `D4` + `action`（1B） | `01` 开启后退模式，`00` 关闭。偏航和平移共用 |
+| `0xD6`（恰好 4B） | SELECT_TARGET | `D6` + `action`（1B） + `track_id`（u16 LE） | 点击画面检测框锁定/解锁目标 Track ID（契约 `target-select-lock-v1`） |
 | `0xD1`（恰好 5B） | POS_REL_HORIZ | `D1` + `x_cm`(i16 LE) + `y_cm`(i16 LE) | 机体系相对水平位移，cm |
 | `0xD2` | POS_VERT | `D2` + `alt_cm`(i16 LE) | 目标垂直高度，cm |
-| `0xE0`（恰好 2B） | FIXED_BOX | `E0` + `action`（1B） | 当前实机跟踪不使用。机端收到后丢掉，不进模式 |
+| `0xE0`（2/4B） | BOX_MODE | `E0 01 [idle_u16]` / `E0 00` / `E0 02 <yaw_offset_i16>` / `E0 03` | 纯航向教学 PID 箱体模式（契约 `box-yaw-track-v2`，Roll/Pitch=0°） |
 | `0x00` + `0xFB` | 云台 + 激光 | `00 FB` + `servo`(u16 LE) + `laser`(u16 LE) | PWM μs |
 
 整数约定：
@@ -95,9 +96,17 @@ Byte1  action  0x01=开始跟踪  0x00=停止跟踪
 
 `D1 01` 的 checksum：`0x02 ⊕ 0x1F ⊕ 0xD1 ⊕ 0x01 = 0xCD`。`D1 00` 为 `0xCC`。
 
-### 3.4 固定自动化（`0xE0` · 当前不使用）
+### 3.4 纯航向教学 PID 箱体模式（`0xE0` · 契约 `box-yaw-track-v2`）
 
-实机飞行跟踪没有这个模式。地面站没有进入按钮。机端收到恰好 2 字节的 `E0 01` / `E0 00` 只记一条日志，然后丢掉，不改飞行状态，也不跑 1000→1200 的油门斜坡。
+用于万向节/箱体台架纯航向跟踪与阶跃响应教学：`Roll = 0°`、`Pitch = 0°` 严格水平锁死；开启后覆盖姿态 PID（`I = 0`、`P = P_base × 1.3`、`D = D_base × 1.25`），解锁后在怠速油门（默认 `1200 μs`，上限 `1450 μs`）下仅旋转航向（Yaw）跟踪 `0xD6` 锁定的 `#track_id` 或执行手动航向阶跃。关闭后自动恢复基准姿态 PID。
+
+| 操作 | Payload | 说明 |
+|------|---------|------|
+| 开启（默认怠速） | `E0 01`（2B） | 开启纯航向箱体模式，跟随 `0xD6` 锁定目标水平误差 |
+| 开启（自定义怠速） | `E0 01 <idle_u16 LE>`（4B） | 指定怠速油门 PWM，限幅 `[1000, 1450]` μs（运行中可在线更新） |
+| 关闭并恢复 PID | `E0 00`（2B） | 退出箱体模式并恢复基准姿态 PID |
+| 手动航向偏移阶跃 | `E0 02 <yaw_offset_cdeg i16 LE>`（4B，兼容 6B） | 相对初始航向偏移，单位 `0.01°`，限幅 `±9000`（`±90.00°`） |
+| 切回视觉航向跟踪 | `E0 03`（2B） | 清除手动航向偏移，恢复视觉 `#track_id` 纯航向跟踪 |
 
 下面第 4 节的水平位移以 `D1` 开头，但是 5 字节；机端只把恰好 2 字节的 `D1 01` / `D1 00` 当成偏航跟踪开关。
 
@@ -277,3 +286,95 @@ Byte15-16  height  uint16 LE
 ```
 
 地面站把两个误差都按半幅 90° 显示。下发一行是 `y ±N cm/s · z ±N cm/s`。bit2 为 0 时显示「未下发」。超过 1 秒没有新包显示「回传中断」。
+
+### 10.2 实时电机状态（`0xFD 0x04` · `4 + 2N` 字节）
+
+方向同样是机端 → 地面站（契约 `cmd31-motor-telemetry` v2），数据源为机端 `Public/PLGUserDefine.hpp` 的 `ControllerData::_EF_Channel_Raw`（Python `telemetry["ef_channel_raw"]`，四旋翼默认取前 4 路 `ef_channel_raw[0..3]`，排除 Pin 4 云台舵机）。机端全状态以 **8 Hz（125 ms）** 持续推送。
+
+```
+Byte0           0xFD
+Byte1           0x04
+Byte2           flags        bit0=armed (1=已解锁 / sys_disarm_flag==False, 0=已上锁)
+                             bit1=data_valid (1=有效)
+                             bit2..7=保留 (0)
+Byte3           motor_count  uint8     电机通道数 N（默认 4，最大 16）
+Byte4..4+2N-1   motor_pwm    uint16 LE × N  各路电调 PWM 输出（1000..2000 μs；0xFFFF 表示该通道不可用）
+```
+
+测试向量（4 电机、已解锁、有效，PWM = `[1150, 1200, 1180, 1210]`，总长 12 字节）：
+
+```
+FD 04 03 04 7E 04 B0 04 9C 04 BA 04
+```
+
+- **中转与轮询**：`RuAPS_GClient` 对 `0xFD 0x04` 全程原始二进制透传（单帧上限 254 字节，无 `0x00` 截断）；每次 `$M<\x00\x1F\x1F` 轮询出队 1 帧，地面站在收到非空 CMD 31 回复后会连续排空队列（单轮最多 6 帧）以防与 YOLO `0xFE` / 跟踪帧相互积压。
+- **超时判断**：超过 1000 ms 未收到新包时，地面站电机监控面板显示「回传中断」。
+
+### 10.3 纯航向教学 PID 箱体模式状态（`0xFD 0x05` · 18 字节 LE · `version = 2`）
+
+方向为机端 → 地面站（契约 `box-yaw-track-v2`），约 8 Hz 推送，与 `0xFD 0x04` / `0xFD 0x06` 共存。
+
+```
+Byte0       0xFD
+Byte1       0x05
+Byte2       flags                0x01=ON  0x02=ARMED  0x04=HAS_VISUAL_TARGET
+                                 0x08=MANUAL_YAW  0x10=PID_APPLIED  0x20=YAW_ONLY
+Byte3       version              2（标识 v2 纯航向布局）
+Byte4-5     target_yaw_cdeg      int16 LE   目标航向角（0.01°，-18000..+18000）
+Byte6-7     actual_yaw_cdeg      int16 LE   实际航向角 att_euler_angle_yaw_v（0.01°）
+Byte8-9     yaw_rate_cmd_cdps    int16 LE   指令偏航角速度（0.01 °/s）
+Byte10-11   actual_yaw_rate_cdps int16 LE   实际陀螺仪偏航角速度（0.01 °/s）
+Byte12-13   idle_throttle_us     uint16 LE  当前 CBTR 怠速油门（1000..1280 μs）
+Byte14-15   err_x_px             int16 LE   锁定目标水平像素误差（px）
+Byte16-17   yaw_err_cdeg         int16 LE   航向角误差 wrap180(target-actual)（0.01°）
+```
+
+### 10.4 目标 Track ID 锁定状态回执（`0xFD 0x06` · 8 字节 LE）
+
+方向为机端 → 地面站（契约 `target-select-lock-v1` + `er2-embodied-cmd31-v1`），约 8 Hz 周期推送且收到 `0xD6` 后立即回发。
+
+```
+Byte0       0xFD
+Byte1       0x06
+Byte2       flags              0x01=SELECTED  0x02=VISIBLE  0x04=HOLDING  0x08=ACTIVE_CTRL
+Byte3       active_mode        0=None, 1=YawTrack(D1), 2=FlightFollow(D3), 3=RangeHold(D4), 4=BoxMode(E0),
+                               5=NAV_POS(D1/D2/D9/DA), 6=YAW_TURN(D7), 7=TIMED_VEL(D8), 8=LANDING(B0)
+Byte4-5     selected_track_id  uint16 LE  已锁定目标 SORT track_id（0 表示未锁定）
+Byte6-7     lost_ms            uint16 LE  目标遮挡/丢失持续毫秒数（可见时为 0）
+```
+
+---
+
+## 11. Gemini Robotics-ER 2 具身控制协议（契约 `er2-embodied-cmd31-v1`）
+
+### 11.1 严格机体坐标系符号约定
+- **X（前后）**：`+` 前进 (Forward)，`-` 后退 (Backward)
+- **Y（左右）**：`+` 左移 (Left)，`-` 右移 (Right)
+- **Z（上下）**：位置指令 `0xD2`/`0xD9` 中 `+` 上升；速度指令 `0xD8` 中 `+` 下降、`-` 上升（地面站封装 `timed_velocity(up_cms)` 时自动取反 `vz_cms = -up_cms`）
+- **Yaw（偏航）**：`0xD7`/`0xD8`/`0xD9` 统一 `+` 顺时针右转 (CW Right)，`-` 逆时针左转 (CCW Left)
+- **画面归一化坐标 `0xDA`**：`x_norm ∈ [0..1000]`（左→右），`y_norm ∈ [0..1000]`（上→下）。ER 2 输出为 `"point": [y, x]`，地面站打包 `0xDA` 时强制映射为 `(x_norm = point[1], y_norm = point[0])`
+
+### 11.2 新增上行载荷（Little-Endian）
+| CmdID | 名称 | Payload 结构 | 说明 |
+|-------|------|--------------|------|
+| `0xCB` | TAKEOFF_HOVER | `CB` + `action(1B)` | `01`=解锁自动起飞悬停，`00`=紧急上锁（受前端开关门控） |
+| `0xCF` | HOVER_STOP | `CF` + `action(1B)` | `01`=急停悬停锁 YawHold；`02`=急停悬停并解除 `0xD6` 目标锁定（AI E-Stop） |
+| `0xD4` (4B) | RANGE_ADJUST | `D4 02 <ref_px i16>` / `D4 03 <delta_pct i16>` | `ref_px ∈ [60..950]`；`delta_pct ∈ [-60..+100]` |
+| `0xD7` (4/6B) | YAW_TURN | `D7` + `mode(1B)` + `angle_ddeg(i16)` + `[max_rate_dps(u16)]` | `01`=相对（`±360°`），`02`=绝对，`00`=停转；默认速率 `45 °/s` |
+| `0xD8` (11B) | TIMED_VELOCITY | `D8` + `vx,vy,vz,yaw_ddps(4×i16)` + `duration_ms(u16)` | 硬件看门狗 `50..3000 ms`，近地 `<25cm` 自动防擦地抑制 |
+| `0xD9` (9B) | POSE_REL_4D | `D9` + `dx,dy,dz,dyaw_ddeg(4×i16)` | Stage 1 三维相对位移到位锁原点 → Stage 2 衔接偏航转向 |
+| `0xDA` (8B) | LOOK_AT_POINT | `DA` + `mode(1B)` + `x_norm,y_norm(2×i16)` + `param(u16)` | `01`=对准+前飞 `forward_cm`；`02`=锁框跟踪 `track_mask`；`03`=机头+云台双轴居中 |
+| `0xDB` (6B) | GIMBAL_ACTION | `DB` + `mode(1B)` + `pitch_param(i16)` + `laser_pwm(i16)` | `00`=回中，`01`=绝对 `0.1°`，`02`=相对 `0.1°`，`03/04`=PWM；`laser<800` 保持不变 |
+
+### 11.3 下行动作状态回执（`0xFD 0x07` · 12 字节 LE）
+```
+Byte0      0xFD
+Byte1      0x07
+Byte2      skill_id      uint8     当前执行的技能指令 ID（如 0xD9 / 0xD7 / 0xDA）
+Byte3      state_flags   uint8     低 4 位 state: 0=IDLE, 1=RUNNING, 2=ARRIVED, 3=STOPPED, 4=REJECTED
+                                   高 4 位 flags: 0x10=ARMED, 0x20=LOW_AGL_GUARD
+Byte4-5    rem_x         int16 LE  剩余 X 距离误差 (cm)
+Byte6-7    rem_y         int16 LE  剩余 Y 距离误差 (cm)
+Byte8-9    rem_z         int16 LE  剩余 Z 距离误差 (cm)
+Byte10-11  rem_yaw_ddeg  int16 LE  剩余偏航角误差 (0.1°)
+```

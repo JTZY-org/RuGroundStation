@@ -267,6 +267,124 @@ export const decodeMSPPayload = (command, payload) => {
     case MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE: {
       if (payload.length === 0) return { message: "(No message / queue empty)" };
 
+      // 0xFD 0x07 具身控制动作状态回执（契约 er2-embodied-cmd31-v1，12 字节 LE）：
+      // <BBBBhhhh: magic(0xFD), subtype(0x07), skill_id(u8), state_flags(u8),
+      //            rem_x(i16 cm), rem_y(i16 cm), rem_z(i16 cm), rem_yaw_ddeg(i16 0.1°)
+      // state = state_flags & 0x0F: 0=IDLE, 1=RUNNING, 2=ARRIVED, 3=STOPPED, 4=REJECTED
+      // flags: 0x10=ARMED, 0x20=LOW_AGL_GUARD
+      if (payload.length >= 12 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x07) {
+        const skillId = view.getUint8(2);
+        const stateFlags = view.getUint8(3);
+        const stateCode = stateFlags & 0x0F;
+        const STATE_NAMES = ['IDLE', 'RUNNING', 'ARRIVED', 'STOPPED', 'REJECTED'];
+        return {
+          isEr2ActionStatus: true,
+          skillId,
+          stateFlags,
+          stateCode,
+          state: STATE_NAMES[stateCode] || `UNKNOWN_${stateCode}`,
+          armed: (stateFlags & 0x10) !== 0,
+          lowAglGuard: (stateFlags & 0x20) !== 0,
+          remXCm: view.getInt16(4, true),
+          remYCm: view.getInt16(6, true),
+          remZCm: view.getInt16(8, true),
+          remYawDdeg: view.getInt16(10, true),
+          remYawDeg: view.getInt16(10, true) / 10
+        };
+      }
+
+      // 0xFD 0x06 目标 Track ID 锁定状态回执（契约 target-select-lock-v1 + er2-embodied-cmd31-v1，8 字节 LE）：
+      // <BBBBHH: magic(0xFD), subtype(0x06), flags, active_mode, selected_track_id(u16), lost_ms(u16)
+      // active_mode: 0=NONE, 1=YAW_TRACK, 2=FLIGHT_FOLLOW, 3=RANGE_HOLD, 4=BOX_MODE,
+      //              5=NAV_POS, 6=YAW_TURN, 7=TIMED_VEL, 8=LANDING
+      if (payload.length >= 8 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x06) {
+        const flags = view.getUint8(2);
+        const activeMode = view.getUint8(3);
+        const ACTIVE_MODE_NAMES = [
+          'NONE',
+          'YAW_TRACK',
+          'FLIGHT_FOLLOW',
+          'RANGE_HOLD',
+          'BOX_MODE',
+          'NAV_POS',
+          'YAW_TURN',
+          'TIMED_VEL',
+          'LANDING'
+        ];
+        return {
+          isTargetLockStatus: true,
+          selected: (flags & 0x01) !== 0,
+          visible: (flags & 0x02) !== 0,
+          holding: (flags & 0x04) !== 0,
+          activeCtrl: (flags & 0x08) !== 0,
+          activeMode,
+          activeModeName: ACTIVE_MODE_NAMES[activeMode] || `MODE_${activeMode}`,
+          selectedTrackId: view.getUint16(4, true),
+          lostMs: view.getUint16(6, true)
+        };
+      }
+
+      // 0xFD 0x05 教学 PID 箱体模式状态回传（18 字节 LE，兼容 v1 与 v2 纯航向契约 box-yaw-track-v2）：
+      // v2 (version=2 / flags&0x20): <BBBBhhhhHhh -> targetYaw, actualYaw (0.01 deg), yawRateCmd, actualYawRate (0.01 deg/s), idleThrottleUs, errXPx, yawErr (0.01 deg)
+      if (payload.length >= 18 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x05) {
+        const flags = view.getUint8(2);
+        const version = view.getUint8(3);
+        const yawOnly = version >= 2 || (flags & 0x20) !== 0;
+        const base = {
+          isBoxModeStatus: true,
+          version,
+          yawOnly,
+          boxOn: (flags & 0x01) !== 0,
+          armed: (flags & 0x02) !== 0,
+          hasVisualTarget: (flags & 0x04) !== 0,
+          manualYawMode: (flags & 0x08) !== 0,
+          manualXyMode: (flags & 0x08) !== 0,
+          pidApplied: (flags & 0x10) !== 0,
+          idleThrottleUs: view.getUint16(12, true),
+          errXPx: view.getInt16(14, true)
+        };
+        if (yawOnly) {
+          return {
+            ...base,
+            targetYawDeg: view.getInt16(4, true) / 100,
+            actualYawDeg: view.getInt16(6, true) / 100,
+            yawRateCmdDps: view.getInt16(8, true) / 100,
+            actualYawRateDps: view.getInt16(10, true) / 100,
+            yawErrDeg: view.getInt16(16, true) / 100
+          };
+        }
+        return {
+          ...base,
+          targetRollDeg: view.getInt16(4, true) / 100,
+          targetPitchDeg: view.getInt16(6, true) / 100,
+          actualRollDeg: view.getInt16(8, true) / 100,
+          actualPitchDeg: view.getInt16(10, true) / 100,
+          errYPx: view.getInt16(16, true)
+        };
+      }
+
+      // 0xFD 0x04 实时电机状态回传（契约 cmd31-motor-telemetry v2）：
+      // 4 字节头 + N * uint16 LE (ESC PWM μs，0xFFFF 表示该通道不可用)
+      // flags: bit0=armed (1=已解锁), bit1=data_valid (1=有效)
+      if (payload.length >= 4 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x04) {
+        const flags = view.getUint8(2);
+        const motorCount = view.getUint8(3);
+        if (motorCount <= 16 && payload.length >= 4 + motorCount * 2) {
+          const motors = [];
+          for (let i = 0; i < motorCount; i++) {
+            const pwm = view.getUint16(4 + i * 2, true);
+            motors.push(pwm === 0xFFFF ? null : pwm);
+          }
+          return {
+            isMotorStatus: true,
+            armed: (flags & 0x01) !== 0,
+            valid: (flags & 0x02) !== 0,
+            motorCount,
+            motors
+          };
+        }
+      }
+
       // 机端跟踪判断：0xFD 0x01 是偏航跟踪。不是 YOLO（0xFE），也不是文本。
       // flags bit0=开关 bit1=有行人 bit2=本拍已调用 APMControllerSpeed
       // turn：人在画面右侧 +1，左侧 -1，死区 0

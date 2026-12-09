@@ -1,0 +1,467 @@
+// Pure (React-independent) ER 2 embodied control state machine core.
+// Handles Tool Call -> CMD 31 dispatch, 0xFD 0x07 ARRIVED/STOPPED/REJECTED awaiting,
+// coordinate annotations extraction, E-Stop (0xCF), and Pilot Override preemption.
+
+import {
+  ER2_ACTION_STATES,
+  ER2_SYSTEM_INSTRUCTION,
+  ER2_TOOL_DECLARATIONS,
+  buildEr2LandPayload,
+  buildEr2TakeoffPayload,
+  buildGimbalActionPayload,
+  buildHoverStopPayload,
+  buildLookAtPointPayload,
+  buildPoseRel4dPayload,
+  buildRangeAdjustPayload,
+  buildSetAltitudePayload,
+  buildTimedVelocityPayload,
+  buildYawTurnPayload,
+  toHex
+} from './er2Protocol.js';
+import {
+  DEFAULT_ER2_BASE_URL,
+  DEFAULT_ER2_REST_MODEL,
+  generateEr2Content
+} from './geminiEr2Client.js';
+
+export const AGENT_PHASES = {
+  IDLE: 'IDLE',
+  THINKING: 'THINKING',
+  EXECUTING: 'EXECUTING',
+  WAITING_ARRIVAL: 'WAITING_ARRIVAL',
+  OBSERVING: 'OBSERVING',
+  COMPLETED: 'COMPLETED',
+  STOPPED: 'STOPPED',
+  ERROR: 'ERROR'
+};
+
+// Waiter manager for 0xFD 0x07 action receipts
+export class Er2ActionWaiter {
+  constructor() {
+    this.pending = null;
+  }
+
+  waitForReceipt({ expectedSkillId = null, timeoutMs = 15000, signal = null } = {}) {
+    this.cancel('superseded');
+    return new Promise((resolve) => {
+      const startedAt = Date.now();
+      let settled = false;
+      let sawRunning = false;
+
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        if (this.pending?.finish === finish) this.pending = null;
+        resolve({ ...outcome, elapsedMs: Date.now() - startedAt });
+      };
+
+      const onAbort = () => {
+        finish({ status: 'ABORTED', reason: 'aborted_by_pilot_or_estop' });
+      };
+
+      const timer = setTimeout(() => {
+        finish({ status: 'TIMEOUT', reason: `等待 0xFD 0x07 回执超时 (${timeoutMs}ms)` });
+      }, timeoutMs);
+
+      if (signal) {
+        if (signal.aborted) {
+          finish({ status: 'ABORTED', reason: 'aborted_before_wait' });
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      this.pending = {
+        expectedSkillId,
+        finish,
+        onReceipt: (receipt) => {
+          if (!receipt || !receipt.isEr2ActionStatus) return;
+          if (expectedSkillId != null && receipt.skillId !== expectedSkillId && receipt.skillId !== 0) {
+            // Allow STOPPED/REJECTED from any skill (e.g. 0xCF override)
+            if (receipt.stateCode !== ER2_ACTION_STATES.STOPPED && receipt.stateCode !== ER2_ACTION_STATES.REJECTED) {
+              return;
+            }
+          }
+
+          if (receipt.lowAglGuard) {
+            finish({ status: 'LOW_AGL_GUARD', receipt, reason: '超声波近地保护 (<25cm) 触发' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.RUNNING) {
+            sawRunning = true;
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.ARRIVED) {
+            finish({ status: 'ARRIVED', receipt });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.STOPPED) {
+            finish({ status: 'STOPPED', receipt, reason: '机端动作已急停 (STOPPED)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.REJECTED) {
+            finish({ status: 'REJECTED', receipt, reason: '机端拒绝执行该动作 (REJECTED)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.IDLE && sawRunning) {
+            finish({ status: 'ARRIVED', receipt, reason: '动作已回归 IDLE' });
+          }
+        }
+      };
+    });
+  }
+
+  onActionStatus(receipt) {
+    if (this.pending) {
+      this.pending.onReceipt(receipt);
+    }
+  }
+
+  cancel(reason = 'cancelled') {
+    if (this.pending) {
+      this.pending.finish({ status: 'ABORTED', reason });
+    }
+  }
+}
+
+// Parse optional JSON point/box_2d annotations from model text or look_at_point calls
+export function extractEr2Annotations({ text = '', functionCalls = [] }) {
+  const points = [];
+  const boxes = [];
+
+  for (const call of functionCalls || []) {
+    if (call?.name === 'look_at_point' && Array.isArray(call.args?.point) && call.args.point.length >= 2) {
+      points.push({
+        y: Number(call.args.point[0]),
+        x: Number(call.args.point[1]),
+        label: call.args.label || `瞄准 (${call.args.mode || 'approach'})`
+      });
+      if (Array.isArray(call.args?.box_2d) && call.args.box_2d.length >= 4) {
+        boxes.push({
+          box_2d: call.args.box_2d.slice(0, 4).map(Number),
+          label: call.args.label || '目标区域'
+        });
+      }
+    }
+  }
+
+  // Also scan JSON blocks in text for {"point":[y,x],"label":...} or {"box_2d":[...],"label":...}
+  if (typeof text === 'string' && (text.includes('"point"') || text.includes('"box_2d"'))) {
+    const jsonBlocks = text.match(/```json\s*([\s\S]*?)```/gi) || [text];
+    for (const block of jsonBlocks) {
+      const cleaned = block.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
+      try {
+        const parsed = JSON.parse(cleaned);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          if (Array.isArray(item?.point) && item.point.length >= 2) {
+            points.push({ y: Number(item.point[0]), x: Number(item.point[1]), label: item.label || 'ER2 点位' });
+          }
+          if (Array.isArray(item?.box_2d) && item.box_2d.length >= 4) {
+            boxes.push({ box_2d: item.box_2d.slice(0, 4).map(Number), label: item.label || 'ER2 框选' });
+          }
+        }
+      } catch {
+        // Ignore non-JSON prose
+      }
+    }
+  }
+
+  return { points, boxes };
+}
+
+export async function executeEr2ToolCall({
+  call,
+  sendCmd31,
+  waiter,
+  getSnapshot,
+  captureFrame,
+  allowAiTakeoff = false,
+  onAnnotation,
+  onPhaseChange,
+  signal
+}) {
+  const name = call?.name;
+  const args = call?.args || {};
+  const snapshot = getSnapshot ? getSnapshot() : {};
+
+  if (name === 'get_drone_state') {
+    const frame = captureFrame ? captureFrame() : null;
+    return {
+      ok: true,
+      telemetry: snapshot,
+      hasFrame: Boolean(frame?.base64),
+      frame
+    };
+  }
+
+  if (name === 'hover_stop') {
+    const clearLock = Boolean(args.clear_target_lock);
+    const payload = buildHoverStopPayload(clearLock);
+    const sent = sendCmd31(payload, clearLock ? 'ER2 急停悬停并清锁 (CF 02)' : 'ER2 急停悬停 (CF 01)');
+    return { ok: sent, cmdHex: toHex(payload), status: sent ? 'STOPPED_TO_HOVER' : 'SEND_FAILED' };
+  }
+
+  if (name === 'takeoff_hover') {
+    if (!allowAiTakeoff) {
+      return {
+        ok: false,
+        status: 'PERMISSION_DENIED',
+        reason: '飞手尚未在设置中开启「允许 AI 自动起飞」开关，已拦截 0xCB 01 指令。'
+      };
+    }
+    const payload = buildEr2TakeoffPayload(true);
+    const sent = sendCmd31(payload, 'ER2 自动解锁起飞悬停 (CB 01)');
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xCB);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xCB, timeoutMs: 12000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'land') {
+    const cancel = Boolean(args.cancel);
+    const payload = buildEr2LandPayload(!cancel);
+    const sent = sendCmd31(payload, cancel ? 'ER2 取消降落 (B0 00)' : 'ER2 自主降落 (B0 01)');
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (cancel) return { ok: true, cmdHex: toHex(payload), status: 'LAND_CANCELLED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xB0);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xB0, timeoutMs: 25000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'move_relative_4d') {
+    const payload = buildPoseRel4dPayload(args);
+    const sent = sendCmd31(
+      payload,
+      `ER2 4D位移 fwd=${args.forward_cm || 0} left=${args.left_cm || 0} up=${args.up_cm || 0} yaw=${args.yaw_cw_deg || 0}° (D9)`
+    );
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD9);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD9, timeoutMs: 18000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'set_altitude') {
+    const payload = buildSetAltitudePayload(args.alt_cm);
+    const sent = sendCmd31(payload, `ER2 目标定高 ${args.alt_cm}cm (D2)`);
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD2);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD2, timeoutMs: 15000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'yaw_turn') {
+    const payload = buildYawTurnPayload(args.mode, args.angle_deg, args.max_rate_dps);
+    const sent = sendCmd31(payload, `ER2 偏航转向 ${args.mode} ${args.angle_deg}° (D7)`);
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (args.mode === 'stop') return { ok: true, cmdHex: toHex(payload), status: 'YAW_STOPPED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD7);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD7, timeoutMs: 18000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'timed_velocity') {
+    const payload = buildTimedVelocityPayload(args);
+    const durMs = Math.max(50, Math.min(3000, Math.round(Number(args.duration_ms) || 500)));
+    const sent = sendCmd31(
+      payload,
+      `ER2 定时速度 fwd=${args.forward_cms || 0} left=${args.left_cms || 0} up=${args.up_cms || 0} yaw=${args.yaw_cw_dps || 0} ${durMs}ms (D8)`
+    );
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD8);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD8, timeoutMs: durMs + 3000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'look_at_point') {
+    const frameFlipped = Boolean(snapshot?.frameFlipped);
+    const payload = buildLookAtPointPayload({ ...args, frameFlipped });
+    if (onAnnotation && Array.isArray(args.point) && args.point.length >= 2) {
+      onAnnotation({
+        points: [{ y: Number(args.point[0]), x: Number(args.point[1]), label: args.label || `瞄准 (${args.mode})` }],
+        boxes: Array.isArray(args.box_2d) && args.box_2d.length >= 4
+          ? [{ box_2d: args.box_2d.slice(0, 4).map(Number), label: args.label || '目标区域' }]
+          : [],
+        updatedAt: Date.now()
+      });
+    }
+    const sent = sendCmd31(payload, `ER2 画面对准 ${args.mode} pt=[${args.point?.[0]},${args.point?.[1]}] (DA)`);
+    if (!sent) return { ok: false, status: 'SEND_FAILED' };
+    if (args.mode === 'lock_track') {
+      // Lock & track runs continuously on RK3566 at 33Hz/200Hz; return immediately after issuing.
+      return { ok: true, cmdHex: toHex(payload), status: 'TRACKING_ENGAGED' };
+    }
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xDA);
+    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xDA, timeoutMs: 18000, signal });
+    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+  }
+
+  if (name === 'adjust_track_distance') {
+    const payload = buildRangeAdjustPayload(args.mode, args.value);
+    const sent = sendCmd31(payload, `ER2 跟踪调距 ${args.mode}=${args.value} (D4)`);
+    return { ok: sent, cmdHex: toHex(payload), status: sent ? 'APPLIED' : 'SEND_FAILED' };
+  }
+
+  if (name === 'control_gimbal') {
+    const payload = buildGimbalActionPayload(args);
+    const sent = sendCmd31(payload, `ER2 云台 ${args.mode} pitch=${args.pitch_deg || 0}° laser=${args.laser || 'keep'} (DB)`);
+    return { ok: sent, cmdHex: toHex(payload), status: sent ? 'APPLIED' : 'SEND_FAILED' };
+  }
+
+  return { ok: false, status: 'UNKNOWN_TOOL', reason: `未知工具: ${name}` };
+}
+
+// Run one multi-step ReAct task loop against REST gemini-robotics-er-2-preview
+export async function runEr2RestTask({
+  prompt,
+  history = [],
+  config,
+  sendCmd31,
+  waiter,
+  getSnapshot,
+  captureFrame,
+  onEvent,
+  onAnnotation,
+  onPhaseChange,
+  signal,
+  maxSteps = 8,
+  fetchImpl = globalThis.fetch
+}) {
+  const contents = [...history];
+  const initialFrame = captureFrame ? captureFrame() : null;
+  const initialSnap = getSnapshot ? getSnapshot() : {};
+
+  const userParts = [
+    {
+      text: `${prompt}\n\n[Current Telemetry]\n${JSON.stringify(initialSnap)}`
+    }
+  ];
+  if (initialFrame?.base64) {
+    userParts.push({
+      inlineData: {
+        mimeType: initialFrame.mimeType || 'image/jpeg',
+        data: initialFrame.base64
+      }
+    });
+  }
+  contents.push({ role: 'user', parts: userParts });
+
+  let finalReply = '';
+  for (let step = 0; step < maxSteps; step++) {
+    if (signal?.aborted) {
+      if (onPhaseChange) onPhaseChange(AGENT_PHASES.STOPPED, 0);
+      return { status: 'STOPPED', contents, finalReply };
+    }
+
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.THINKING, 0);
+    const res = await generateEr2Content({
+      apiKey: config.apiKey,
+      baseUrl: config.baseUrl || DEFAULT_ER2_BASE_URL,
+      model: config.model || DEFAULT_ER2_REST_MODEL,
+      contents,
+      systemInstruction: ER2_SYSTEM_INSTRUCTION,
+      toolDeclarations: ER2_TOOL_DECLARATIONS,
+      thinkingBudget: config.thinkingBudget,
+      signal,
+      fetchImpl
+    });
+
+    if (signal?.aborted) {
+      if (onPhaseChange) onPhaseChange(AGENT_PHASES.STOPPED, 0);
+      return { status: 'STOPPED', contents, finalReply };
+    }
+
+    // Preserve exact model content (including thoughtSignature)
+    contents.push(res.modelContent);
+
+    const ann = extractEr2Annotations({ text: res.text, functionCalls: res.functionCalls });
+    if ((ann.points.length > 0 || ann.boxes.length > 0) && onAnnotation) {
+      onAnnotation({ ...ann, updatedAt: Date.now() });
+    }
+
+    if (res.text) {
+      finalReply = res.text;
+      if (onEvent) onEvent({ kind: 'assistant', text: res.text, step: step + 1 });
+    }
+
+    if (!res.functionCalls.length) {
+      if (onPhaseChange) onPhaseChange(AGENT_PHASES.COMPLETED, 0);
+      return { status: 'COMPLETED', contents, finalReply };
+    }
+
+    const responseParts = [];
+    let shouldHalt = false;
+    let haltReason = '';
+
+    for (const call of res.functionCalls) {
+      if (signal?.aborted) {
+        shouldHalt = true;
+        haltReason = 'aborted';
+        break;
+      }
+      if (onPhaseChange) onPhaseChange(AGENT_PHASES.EXECUTING, 0);
+      if (onEvent) onEvent({ kind: 'tool_call', name: call.name, args: call.args || {}, step: step + 1 });
+
+      const toolResult = await executeEr2ToolCall({
+        call,
+        sendCmd31,
+        waiter,
+        getSnapshot,
+        captureFrame,
+        allowAiTakeoff: Boolean(config.allowAiTakeoff),
+        onAnnotation,
+        onPhaseChange,
+        signal
+      });
+
+      const { frame: explicitFrame, ...cleanResult } = toolResult;
+      if (onEvent) onEvent({ kind: 'tool_result', name: call.name, result: cleanResult, step: step + 1 });
+
+      responseParts.push({
+        functionResponse: {
+          name: call.name,
+          response: cleanResult
+        }
+      });
+
+      if (toolResult.status === 'ABORTED') {
+        shouldHalt = true;
+        haltReason = toolResult.reason || 'aborted';
+        break;
+      }
+    }
+
+    if (shouldHalt || signal?.aborted) {
+      if (onPhaseChange) onPhaseChange(AGENT_PHASES.STOPPED, 0);
+      return { status: 'STOPPED', reason: haltReason, contents, finalReply };
+    }
+
+    // Observe fresh frame + telemetry after executing tools so ER 2 sees the physical result
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.OBSERVING, 0);
+    const freshFrame = captureFrame ? captureFrame() : null;
+    const freshSnap = getSnapshot ? getSnapshot() : {};
+    responseParts.push({
+      text: `[Post-Action Telemetry]\n${JSON.stringify(freshSnap)}`
+    });
+    if (freshFrame?.base64) {
+      responseParts.push({
+        inlineData: {
+          mimeType: freshFrame.mimeType || 'image/jpeg',
+          data: freshFrame.base64
+        }
+      });
+    }
+
+    contents.push({ role: 'user', parts: responseParts });
+  }
+
+  if (onPhaseChange) onPhaseChange(AGENT_PHASES.COMPLETED, 0);
+  return { status: 'MAX_STEPS_REACHED', contents, finalReply };
+}

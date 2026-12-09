@@ -848,7 +848,7 @@ export function MspDashboard({
           className={`tab-btn ${activeTab === 'er2' ? 'active' : ''}`}
           onClick={() => setActiveTab('er2')}
         >
-          AI 具身 (ER2) {(er2Agent.isRunning || er2Agent.liveConnected) && <span className="tab-dot-active er2-dot"></span>}
+          AI 具身 {(er2Agent.isRunning || er2Agent.liveConnected) && <span className="tab-dot-active er2-dot"></span>}
         </button>
         <button 
           type="button"

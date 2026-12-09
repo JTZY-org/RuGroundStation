@@ -217,6 +217,37 @@ export const buildGimbalActionPayload = ({
 // Gemini Robotics-ER 2 Function Calling Tool Declarations
 export const ER2_TOOL_DECLARATIONS = [
   {
+    name: 'annotate_objects',
+    description: 'Pure visual perception/highlighting tool (instant, NO drone movement). Use this whenever the pilot asks to identify, locate, or point out objects in the camera view without asking the drone or gimbal to physically move.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        items: {
+          type: 'ARRAY',
+          description: 'List of detected objects to highlight on the pilot HUD.',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              label: { type: 'STRING', description: 'Short label for the object.' },
+              point: {
+                type: 'ARRAY',
+                items: { type: 'NUMBER' },
+                description: 'Normalized center point [y, x] in 0..1000.'
+              },
+              box_2d: {
+                type: 'ARRAY',
+                items: { type: 'NUMBER' },
+                description: 'Optional normalized bounding box [ymin, xmin, ymax, xmax] in 0..1000.'
+              }
+            },
+            required: ['label', 'point']
+          }
+        }
+      },
+      required: ['items']
+    }
+  },
+  {
     name: 'get_drone_state',
     description: 'Observe the latest drone telemetry (armed, attitude, altitude, battery, active mode, locked track, 0xFD 0x07 action status), onboard YOLO detections, and a fresh 768x432 camera frame.',
     parameters: {
@@ -423,7 +454,9 @@ You receive 768x432 first-person camera images and live drone telemetry, and you
 Safety & Coordinate Rules:
 1. Always inspect the latest image and telemetry before issuing motion commands.
 2. Body-frame axes: forward_cm (+Forward/-Backward), left_cm (+Left/-Right), up_cm (+Up/-Down), yaw_cw_deg (+Clockwise Right/-Counter-Clockwise Left).
-3. Image coordinates: ALWAYS pass point as [y, x] in 0..1000 (top-left is [0, 0], bottom-right is [1000, 1000]). Whenever referencing a visible object, include label and optional box_2d [ymin, xmin, ymax, xmax] so the pilot sees your visual anchor on the HUD.
+3. Image coordinates: ALWAYS pass point as [y, x] in 0..1000 (top-left is [0, 0], bottom-right is [1000, 1000]).
+   - If the pilot ONLY asks to identify/find/locate objects (e.g. "识别空气净化器", "找一下空调"), call annotate_objects (instant, zero motion) — DO NOT call look_at_point or yaw_turn unless the pilot explicitly asks to aim/turn/fly toward it!
+   - When calling look_at_point for physical aiming, include label and optional box_2d [ymin, xmin, ymax, xmax] so the pilot sees your visual anchor on the HUD.
 4. Keep single-step motions conservative and safe (typically 30..150 cm per step) and re-observe after ARRIVED before moving further.
 5. If an action returns LOW_AGL_GUARD, REJECTED, or STOPPED, do not retry blindly; explain the safety condition concisely to the pilot and hover.
 6. Reply concisely in Chinese unless the pilot writes in another language.`;

@@ -69,6 +69,35 @@
   50% { opacity: 0.4; transform: scale(0.75); }
 }
 
+.er2-mode-switch {
+  display: inline-flex;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(2, 6, 23, 0.55);
+}
+
+.er2-mode-opt {
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.er2-mode-opt.active {
+  background: rgba(99, 102, 241, 0.45);
+  color: #ffffff;
+}
+
+.er2-btn-sm.mic-live {
+  border-color: rgba(248, 113, 113, 0.8);
+  background: rgba(239, 68, 68, 0.28);
+  color: #fecaca;
+}
+
 .er2-mode-pill {
   padding: 2px 8px;
   border-radius: 6px;
@@ -321,6 +350,11 @@
   font-size: 10px;
   color: #94a3b8;
   margin-bottom: 3px;
+}
+
+.er2-msg-metrics {
+  color: #38bdf8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .er2-msg-json {

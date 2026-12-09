@@ -810,11 +810,11 @@ export function VideoPlayer({
             ctx.restore();
           });
 
-          // 绘制 Gemini Robotics-ER 2 空间推理锚点 (point 十字准星 / box_2d 虚线框)
+          // 绘制 Gemini Robotics-ER 2 空间推理锚点 (point 十字准星 / box_2d 虚线框，保留 60 秒)
           const er2Ann = er2AnnotationsRef.current;
-          if (er2Ann && (!er2Ann.updatedAt || now - er2Ann.updatedAt < 15000)) {
-            const annAlpha = er2Ann.updatedAt && now - er2Ann.updatedAt > 12000
-              ? Math.max(0.2, 1 - (now - er2Ann.updatedAt - 12000) / 3000)
+          if (er2Ann && (!er2Ann.updatedAt || now - er2Ann.updatedAt < 60000)) {
+            const annAlpha = er2Ann.updatedAt && now - er2Ann.updatedAt > 55000
+              ? Math.max(0.2, 1 - (now - er2Ann.updatedAt - 55000) / 5000)
               : 1;
             ctx.save();
             ctx.globalAlpha = annAlpha;
@@ -893,7 +893,7 @@ export function VideoPlayer({
   // Register low-overhead offscreen 768x432 JPEG frame capture for Gemini Robotics-ER 2
   useEffect(() => {
     if (!registerFrameCaptureHandler) return;
-    const captureJpegFrame = ({ width = 768, height = 432, quality = 0.72 } = {}) => {
+    const captureJpegFrame = ({ width = 768, height = 432, quality = 0.62 } = {}) => {
       const video = videoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
         return null;

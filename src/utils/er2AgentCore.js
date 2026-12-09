@@ -131,12 +131,41 @@ export class Er2ActionWaiter {
   }
 }
 
-// Parse optional JSON point/box_2d annotations from model text or look_at_point calls
+// Strip old inlineData images from prior turns so we never re-upload stale JPEGs
+export function stripInlineImagesFromHistory(contents = []) {
+  return (contents || []).map((turn) => {
+    if (!turn || !Array.isArray(turn.parts)) return turn;
+    const filtered = turn.parts.filter((p) => !p?.inlineData);
+    return {
+      ...turn,
+      parts: filtered.length > 0 ? filtered : [{ text: '[previous frame omitted]' }]
+    };
+  });
+}
+
+// Parse optional JSON point/box_2d annotations from model text or look_at_point / annotate_objects calls
 export function extractEr2Annotations({ text = '', functionCalls = [] }) {
   const points = [];
   const boxes = [];
 
   for (const call of functionCalls || []) {
+    if (call?.name === 'annotate_objects' && Array.isArray(call.args?.items)) {
+      for (const item of call.args.items) {
+        if (Array.isArray(item?.point) && item.point.length >= 2) {
+          points.push({
+            y: Number(item.point[0]),
+            x: Number(item.point[1]),
+            label: item.label || '目标'
+          });
+        }
+        if (Array.isArray(item?.box_2d) && item.box_2d.length >= 4) {
+          boxes.push({
+            box_2d: item.box_2d.slice(0, 4).map(Number),
+            label: item.label || '目标区域'
+          });
+        }
+      }
+    }
     if (call?.name === 'look_at_point' && Array.isArray(call.args?.point) && call.args.point.length >= 2) {
       points.push({
         y: Number(call.args.point[0]),
@@ -191,6 +220,24 @@ export async function executeEr2ToolCall({
   const name = call?.name;
   const args = call?.args || {};
   const snapshot = getSnapshot ? getSnapshot() : {};
+
+  if (name === 'annotate_objects') {
+    const items = Array.isArray(args.items) ? args.items : [];
+    const points = [];
+    const boxes = [];
+    for (const item of items) {
+      if (Array.isArray(item?.point) && item.point.length >= 2) {
+        points.push({ y: Number(item.point[0]), x: Number(item.point[1]), label: item.label || '目标' });
+      }
+      if (Array.isArray(item?.box_2d) && item.box_2d.length >= 4) {
+        boxes.push({ box_2d: item.box_2d.slice(0, 4).map(Number), label: item.label || '目标区域' });
+      }
+    }
+    if (onAnnotation && (points.length > 0 || boxes.length > 0)) {
+      onAnnotation({ points, boxes, updatedAt: Date.now() });
+    }
+    return { ok: true, status: 'ANNOTATED', count: points.length, skipReobserve: true };
+  }
 
   if (name === 'get_drone_state') {
     const frame = captureFrame ? captureFrame() : null;
@@ -334,8 +381,11 @@ export async function runEr2RestTask({
   maxSteps = 8,
   fetchImpl = globalThis.fetch
 }) {
-  const contents = [...history];
+  const contents = stripInlineImagesFromHistory(history);
+  const capStart = performance.now();
   const initialFrame = captureFrame ? captureFrame() : null;
+  const captureMs = Math.round(performance.now() - capStart);
+  const frameKb = initialFrame?.base64 ? Math.round((initialFrame.base64.length * 3) / 4 / 1024) : 0;
   const initialSnap = getSnapshot ? getSnapshot() : {};
 
   const userParts = [
@@ -388,7 +438,20 @@ export async function runEr2RestTask({
 
     if (res.text) {
       finalReply = res.text;
-      if (onEvent) onEvent({ kind: 'assistant', text: res.text, step: step + 1 });
+      if (onEvent) {
+        onEvent({
+          kind: 'assistant',
+          text: res.text,
+          step: step + 1,
+          metrics: {
+            apiMs: res.apiMs,
+            captureMs: step === 0 ? captureMs : undefined,
+            frameKb: step === 0 ? frameKb : undefined,
+            thoughtsTokens: res.usage?.thoughtsTokenCount ?? 0,
+            totalTokens: res.usage?.totalTokenCount ?? 0
+          }
+        });
+      }
     }
 
     if (!res.functionCalls.length) {
@@ -399,6 +462,7 @@ export async function runEr2RestTask({
     const responseParts = [];
     let shouldHalt = false;
     let haltReason = '';
+    let allSkipReobserve = true;
 
     for (const call of res.functionCalls) {
       if (signal?.aborted) {
@@ -407,7 +471,20 @@ export async function runEr2RestTask({
         break;
       }
       if (onPhaseChange) onPhaseChange(AGENT_PHASES.EXECUTING, 0);
-      if (onEvent) onEvent({ kind: 'tool_call', name: call.name, args: call.args || {}, step: step + 1 });
+      if (onEvent) {
+        onEvent({
+          kind: 'tool_call',
+          name: call.name,
+          args: call.args || {},
+          step: step + 1,
+          metrics: {
+            apiMs: res.apiMs,
+            captureMs: step === 0 ? captureMs : undefined,
+            frameKb: step === 0 ? frameKb : undefined,
+            thoughtsTokens: res.usage?.thoughtsTokenCount ?? 0
+          }
+        });
+      }
 
       const toolResult = await executeEr2ToolCall({
         call,
@@ -421,7 +498,8 @@ export async function runEr2RestTask({
         signal
       });
 
-      const { frame: explicitFrame, ...cleanResult } = toolResult;
+      const { frame: explicitFrame, skipReobserve, ...cleanResult } = toolResult;
+      if (!skipReobserve) allSkipReobserve = false;
       if (onEvent) onEvent({ kind: 'tool_result', name: call.name, result: cleanResult, step: step + 1 });
 
       responseParts.push({
@@ -443,7 +521,20 @@ export async function runEr2RestTask({
       return { status: 'STOPPED', reason: haltReason, contents, finalReply };
     }
 
-    // Observe fresh frame + telemetry after executing tools so ER 2 sees the physical result
+    if (allSkipReobserve) {
+      // Pure visual annotation completed; no physical motion occurred, so skip re-uploading another JPEG!
+      contents.push({ role: 'user', parts: responseParts });
+      continue;
+    }
+
+    // Observe fresh frame + telemetry after executing physical tools so ER 2 sees the physical result
+    // Strip stale images from earlier turns before attaching the fresh post-action frame
+    for (let i = 0; i < contents.length; i++) {
+      if (Array.isArray(contents[i]?.parts)) {
+        const noImg = contents[i].parts.filter((p) => !p?.inlineData);
+        contents[i] = { ...contents[i], parts: noImg.length ? noImg : [{ text: '[previous frame omitted]' }] };
+      }
+    }
     if (onPhaseChange) onPhaseChange(AGENT_PHASES.OBSERVING, 0);
     const freshFrame = captureFrame ? captureFrame() : null;
     const freshSnap = getSnapshot ? getSnapshot() : {};

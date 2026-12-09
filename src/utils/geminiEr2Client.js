@@ -62,6 +62,7 @@ export async function generateEr2Content({
     body.tools = [{ functionDeclarations: toolDeclarations }];
   }
 
+  const reqStart = performance.now();
   const res = await fetchImpl(endpoint, {
     method: 'POST',
     headers: {
@@ -73,6 +74,7 @@ export async function generateEr2Content({
   });
 
   const rawText = await res.text();
+  const apiMs = Math.round(performance.now() - reqStart);
   let json = null;
   try {
     json = rawText ? JSON.parse(rawText) : null;
@@ -112,7 +114,8 @@ export async function generateEr2Content({
     functionCalls,
     finishReason: candidate?.finishReason || 'UNKNOWN',
     usage: json?.usageMetadata || null,
-    modelVersion: json?.modelVersion || model
+    modelVersion: json?.modelVersion || model,
+    apiMs
   };
 }
 
@@ -149,12 +152,15 @@ export class GeminiEr2LiveSession {
     baseUrl = DEFAULT_ER2_BASE_URL,
     wsBaseUrl = '',
     model = DEFAULT_ER2_LIVE_MODEL,
+    thinkingBudget = 0,
     systemInstruction = '',
     toolDeclarations = [],
     onReady,
     onText,
+    onInputTranscript,
     onToolCall,
     onTurnComplete,
+    onInterrupted,
     onError,
     onClose,
     WebSocketImpl = globalThis.WebSocket
@@ -162,12 +168,15 @@ export class GeminiEr2LiveSession {
     this.apiKey = String(apiKey || '').trim();
     this.wsRoot = deriveWsBaseUrl(baseUrl, wsBaseUrl);
     this.model = model;
+    this.thinkingBudget = thinkingBudget;
     this.systemInstruction = systemInstruction;
     this.toolDeclarations = toolDeclarations;
     this.onReady = onReady;
     this.onText = onText;
+    this.onInputTranscript = onInputTranscript;
     this.onToolCall = onToolCall;
     this.onTurnComplete = onTurnComplete;
+    this.onInterrupted = onInterrupted;
     this.onError = onError;
     this.onClose = onClose;
     this.WebSocketImpl = WebSocketImpl;
@@ -185,12 +194,19 @@ export class GeminiEr2LiveSession {
     this.isSetupDone = false;
 
     ws.onopen = () => {
+      const generationConfig = {
+        responseModalities: ['TEXT']
+      };
+      if (Number.isFinite(Number(this.thinkingBudget)) && Number(this.thinkingBudget) >= 0) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget: Math.round(Number(this.thinkingBudget))
+        };
+      }
       const setupMsg = {
         setup: {
           model: `models/${this.model}`,
-          generationConfig: {
-            responseModalities: ['TEXT']
-          },
+          generationConfig,
+          inputAudioTranscription: {},
           systemInstruction: this.systemInstruction
             ? { parts: [{ text: this.systemInstruction }] }
             : undefined,
@@ -219,6 +235,15 @@ export class GeminiEr2LiveSession {
           if (this.onToolCall) this.onToolCall(msg.toolCall.functionCalls);
         }
 
+        const inTranscript = msg.serverContent?.inputTranscription?.text;
+        if (inTranscript && this.onInputTranscript) {
+          this.onInputTranscript(inTranscript);
+        }
+
+        if (msg.serverContent?.interrupted && this.onInterrupted) {
+          this.onInterrupted();
+        }
+
         const parts = msg.serverContent?.modelTurn?.parts;
         if (Array.isArray(parts)) {
           const chunk = parts
@@ -229,7 +254,7 @@ export class GeminiEr2LiveSession {
         }
 
         if (msg.serverContent?.turnComplete) {
-          if (this.onTurnComplete) this.onTurnComplete();
+          if (this.onTurnComplete) this.onTurnComplete(msg.usageMetadata || null);
         }
       } catch (err) {
         if (this.onError) this.onError(err);
@@ -250,8 +275,26 @@ export class GeminiEr2LiveSession {
     if (!this.ws || this.ws.readyState !== 1 || !this.isSetupDone || !base64Jpeg) return false;
     this.ws.send(JSON.stringify({
       realtimeInput: {
-        mediaChunks: [{ mimeType: 'image/jpeg', data: base64Jpeg }]
+        video: { mimeType: 'image/jpeg', data: base64Jpeg }
       }
+    }));
+    return true;
+  }
+
+  sendAudioChunk(base64Pcm16k) {
+    if (!this.ws || this.ws.readyState !== 1 || !this.isSetupDone || !base64Pcm16k) return false;
+    this.ws.send(JSON.stringify({
+      realtimeInput: {
+        audio: { mimeType: 'audio/pcm;rate=16000', data: base64Pcm16k }
+      }
+    }));
+    return true;
+  }
+
+  sendAudioStreamEnd() {
+    if (!this.ws || this.ws.readyState !== 1 || !this.isSetupDone) return false;
+    this.ws.send(JSON.stringify({
+      realtimeInput: { audioStreamEnd: true }
     }));
     return true;
   }

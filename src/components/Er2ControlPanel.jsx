@@ -37,10 +37,17 @@ export function Er2ControlPanel({
     isRunning,
     messages,
     liveConnected,
+    liveConnecting,
+    liveMicOn,
+    liveMicLevel,
+    liveFramesSent,
+    ttsEnabled,
+    setTtsEnabled,
     testState,
     sendPrompt,
     startLiveSession,
     stopLiveSession,
+    toggleLiveMic,
     triggerEStop,
     runConnectionTest,
     clearHistory
@@ -118,12 +125,25 @@ export function Er2ControlPanel({
       <div className="er2-header-bar">
         <div className="er2-status-group">
           <span className={`er2-phase-badge phase-${phase.toLowerCase()}`}>
-            {isRunning && <span className="er2-pulse" />}
-            {PHASE_LABELS[phase] || phase}
+            {(isRunning || liveConnected) && <span className="er2-pulse" />}
+            {liveConnected ? `Live 在线 (${liveFramesSent}帧)` : (PHASE_LABELS[phase] || phase)}
           </span>
-          <span className="er2-mode-pill">
-            {config.mode === 'live' ? (liveConnected ? 'Live 流在线' : 'Live 离线') : 'REST ReAct'}
-          </span>
+          <div className="er2-mode-switch" role="group" aria-label="调用模式">
+            <button
+              type="button"
+              className={`er2-mode-opt ${config.mode === 'rest' ? 'active' : ''}`}
+              onClick={() => { stopLiveSession(); updateConfig({ mode: 'rest' }); }}
+            >
+              REST
+            </button>
+            <button
+              type="button"
+              className={`er2-mode-opt ${config.mode === 'live' ? 'active' : ''}`}
+              onClick={() => updateConfig({ mode: 'live' })}
+            >
+              Live
+            </button>
+          </div>
           {er2ActionFresh && er2ActionStatus?.lowAglGuard && (
             <span className="er2-agl-warn">⚠️ 近地保护 &lt;25cm</span>
           )}
@@ -131,13 +151,33 @@ export function Er2ControlPanel({
 
         <div className="er2-header-actions">
           {config.mode === 'live' && (
-            <button
-              type="button"
-              className={`er2-btn-sm ${liveConnected ? 'active' : ''}`}
-              onClick={liveConnected ? stopLiveSession : startLiveSession}
-            >
-              {liveConnected ? '断开 Live' : '连接 Live'}
-            </button>
+            <>
+              <button
+                type="button"
+                className={`er2-btn-sm ${liveConnected ? 'active' : ''}`}
+                onClick={liveConnected ? stopLiveSession : startLiveSession}
+                disabled={liveConnecting}
+              >
+                {liveConnecting ? '连接中…' : (liveConnected ? '断开 Live' : '⚡ 连接 Live')}
+              </button>
+              <button
+                type="button"
+                className={`er2-btn-sm ${liveMicOn ? 'mic-live' : ''}`}
+                onClick={toggleLiveMic}
+                disabled={!liveConnected}
+                title="开启 16kHz PCM 实时麦克风流直连 ER 2 Live API"
+              >
+                {liveMicOn ? `🎤 麦开 ${Math.round(liveMicLevel * 100)}%` : '🎤 开麦'}
+              </button>
+              <button
+                type="button"
+                className={`er2-btn-sm ${ttsEnabled ? 'active' : ''}`}
+                onClick={() => setTtsEnabled((v) => !v)}
+                title="自动语音播报 ER 2 的中文回复"
+              >
+                {ttsEnabled ? '🔊 播报开' : '🔇 静音'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -302,7 +342,7 @@ export function Er2ControlPanel({
             key={idx}
             type="button"
             className="er2-chip"
-            disabled={isRunning}
+            disabled={config.mode === 'rest' && isRunning}
             onClick={() => sendPrompt(task)}
           >
             {task}
@@ -322,6 +362,14 @@ export function Er2ControlPanel({
             <div className="er2-msg-meta">
               <span className="er2-msg-role">
                 {m.kind === 'user' ? '飞手' : m.kind === 'assistant' ? 'ER 2' : m.kind === 'tool_call' ? `Tool → ${m.name}` : m.kind === 'tool_result' ? `回执 ← ${m.name}` : '系统'}
+                {m.metrics && (
+                  <span className="er2-msg-metrics">
+                    {m.metrics.captureMs != null ? ` · 抽帧 ${m.metrics.captureMs}ms (${m.metrics.frameKb}KB)` : ''}
+                    {m.metrics.firstTokenMs != null ? ` · 首字 ${m.metrics.firstTokenMs}ms` : ''}
+                    {m.metrics.apiMs != null ? ` · API ${m.metrics.apiMs}ms` : ''}
+                    {m.metrics.thoughtsTokens != null ? ` · 思考 ${m.metrics.thoughtsTokens}tok` : ''}
+                  </span>
+                )}
               </span>
               <span className="er2-msg-time">{m.time}</span>
             </div>
@@ -354,7 +402,7 @@ export function Er2ControlPanel({
           onChange={(e) => setInputText(e.target.value)}
           placeholder={isRunning ? 'ER 2 执行中，按 Esc 或点急停可随时中断…' : '输入具身控制自然语言指令…'}
         />
-        <button type="submit" className="er2-send-btn" disabled={isRunning || !inputText.trim()}>
+        <button type="submit" className="er2-send-btn" disabled={(config.mode === 'rest' && isRunning) || !inputText.trim()}>
           发送
         </button>
         {messages.length > 0 && (

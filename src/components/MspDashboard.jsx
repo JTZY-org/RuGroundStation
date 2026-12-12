@@ -71,6 +71,10 @@ const buildSelectTargetPayload = (trackId) => {
   return id > 0 ? [0xD6, 0x01, ...u16Le(id)] : [0xD6, 0x00, 0x00, 0x00];
 };
 
+const GCS_PRIMARY_PORT = 27016;
+const GCS_FALLBACK_PORT = 27015;
+const GCS_PROBE_TIMEOUT_MS = 1500;
+
 const TRACK_JUDGE_STALE_MS = 1000;
 const MOTOR_STATUS_STALE_MS = 1000;
 const BOX_STATUS_STALE_MS = 1000;
@@ -154,10 +158,10 @@ export function MspDashboard({
   deviceIp
 }) {
   const isStreamActive = streamConnected !== undefined ? streamConnected : rtspConnected;
-  const wsUrl = `ws://${deviceIp}:27015`;
   const [manualGcsConnect, setManualGcsConnect] = useState(false);
   const shouldConnect = Boolean(isStreamActive || manualGcsConnect);
   const [isConnected, setIsConnected] = useState(false);
+  const [connectedPort, setConnectedPort] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeTab, setActiveTab] = useState('tracking'); // 'tracking' | 'flight' | 'manual' // 'tracking' | 'flight' | 'manual'
   
@@ -592,41 +596,118 @@ export function MspDashboard({
     }
   }, [addLog, onTargetLockUpdate, onTelemetryUpdate, onYoloBoxUpdate, pollNext]);
 
+  const connectAttemptRef = useRef(0);
+  const probeTimerRef = useRef(null);
+
   const connect = useCallback(() => {
-    if (wsRef.current) {
-      try { wsRef.current.close(); } catch {}
-      wsRef.current = null;
+    const attemptId = ++connectAttemptRef.current;
+    if (probeTimerRef.current) {
+      clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = null;
     }
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = 'arraybuffer';
-
-    ws.onopen = () => {
-      setIsConnected(true);
-      setErrorMsg('');
-      isPollingRef.current = true;
-      currentPollIndex.current = 0;
-      pollNext();
-    };
-    ws.onmessage = handleMessage;
-    ws.onerror = () => {
-      setErrorMsg('GCS 无法连接，正在自动重试…');
-      setIsConnected(false);
-    };
-    ws.onclose = () => {
-      setIsConnected(false);
-      isPollingRef.current = false;
-    };
-    wsRef.current = ws;
-  }, [handleMessage, pollNext, wsUrl]);
-
-  const disconnect = useCallback(() => {
-    isPollingRef.current = false;
-    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
     if (wsRef.current) {
       try { wsRef.current.close(); } catch {}
       wsRef.current = null;
     }
     setIsConnected(false);
+    setConnectedPort(null);
+
+    const openPort = (port, fallbackPort = null) => {
+      if (connectAttemptRef.current !== attemptId) return;
+      const url = `ws://${deviceIp}:${port}`;
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      wsRef.current = ws;
+
+      let opened = false;
+      let fellBack = false;
+
+      const triggerFallback = (reason) => {
+        if (fellBack || opened || connectAttemptRef.current !== attemptId) return;
+        fellBack = true;
+        if (probeTimerRef.current) {
+          clearTimeout(probeTimerRef.current);
+          probeTimerRef.current = null;
+        }
+        try {
+          ws.onopen = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          ws.onmessage = null;
+          ws.close();
+        } catch {}
+        if (fallbackPort != null) {
+          addLog(`端口 :${port} 不可用 (${reason})，回退连接 :${fallbackPort}`, 'warning');
+          openPort(fallbackPort, null);
+        } else {
+          setErrorMsg('GCS 无法连接 (:27016 / :27015)，请检查设备链路');
+          setIsConnected(false);
+          setConnectedPort(null);
+        }
+      };
+
+      if (fallbackPort != null) {
+        probeTimerRef.current = setTimeout(() => {
+          triggerFallback('探测超时');
+        }, GCS_PROBE_TIMEOUT_MS);
+      }
+
+      ws.onopen = () => {
+        if (connectAttemptRef.current !== attemptId) {
+          try { ws.close(); } catch {}
+          return;
+        }
+        opened = true;
+        if (probeTimerRef.current) {
+          clearTimeout(probeTimerRef.current);
+          probeTimerRef.current = null;
+        }
+        setIsConnected(true);
+        setConnectedPort(port);
+        setErrorMsg('');
+        addLog(`GCS 已连接 ${url}`, 'success');
+        isPollingRef.current = true;
+        currentPollIndex.current = 0;
+        pollNext();
+      };
+      ws.onmessage = handleMessage;
+      ws.onerror = () => {
+        if (!opened) {
+          triggerFallback('连接失败');
+        } else if (connectAttemptRef.current === attemptId) {
+          setErrorMsg(`GCS (:${port}) 链路异常`);
+          setIsConnected(false);
+        }
+      };
+      ws.onclose = () => {
+        if (!opened) {
+          triggerFallback('连接关闭');
+        } else if (connectAttemptRef.current === attemptId) {
+          setIsConnected(false);
+          setConnectedPort(null);
+          isPollingRef.current = false;
+        }
+      };
+    };
+
+    // 优先探测并连接 27016；仅当 27016 不可用时才回退连接 27015（27016 可用时不触碰 27015）
+    openPort(GCS_PRIMARY_PORT, GCS_FALLBACK_PORT);
+  }, [addLog, deviceIp, handleMessage, pollNext]);
+
+  const disconnect = useCallback(() => {
+    connectAttemptRef.current += 1;
+    isPollingRef.current = false;
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (probeTimerRef.current) {
+      clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      try { wsRef.current.close(); } catch {}
+      wsRef.current = null;
+    }
+    setIsConnected(false);
+    setConnectedPort(null);
   }, []);
 
   useEffect(() => {
@@ -707,7 +788,7 @@ export function MspDashboard({
         <div className="topbar-left">
           <div className={`status-pill ${isConnected ? 'online' : 'offline'}`}>
             <span className="dot"></span>
-            {isConnected ? 'GCS 链路正常' : 'GCS 离线'}
+            {isConnected ? `GCS 链路正常 (:${connectedPort})` : 'GCS 离线'}
           </div>
           {!isStreamActive && (
             <button

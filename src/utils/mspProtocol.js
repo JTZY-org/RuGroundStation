@@ -267,29 +267,54 @@ export const decodeMSPPayload = (command, payload) => {
     case MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE: {
       if (payload.length === 0) return { message: "(No message / queue empty)" };
 
-      // 0xFD 0x07 具身控制动作状态回执（契约 er2-embodied-cmd31-v1，12 字节 LE）：
-      // <BBBBhhhh: magic(0xFD), subtype(0x07), skill_id(u8), state_flags(u8),
-      //            rem_x(i16 cm), rem_y(i16 cm), rem_z(i16 cm), rem_yaw_ddeg(i16 0.1°)
-      // state = state_flags & 0x0F: 0=IDLE, 1=RUNNING, 2=ARRIVED, 3=STOPPED, 4=REJECTED
-      // flags: 0x10=ARMED, 0x20=LOW_AGL_GUARD
+      // 0xFD 0x07 具身控制动作状态回执（契约 er2-embodied-cmd31-v2 Rev 2，向下兼容 v1 12B）：
+      // v1 (12B LE): <BBBBhhhh: magic(0xFD), subtype(0x07), skill_id(u8), state_flags(u8),
+      //              rem_x(i16 cm), rem_y(i16 cm), rem_z(i16 cm), rem_yaw_ddeg(i16 0.1°)
+      // v2 (20B LE, state_flags & 0x80): 追加 <BBhhh:
+      //              action_seq(u8), fault_flags(u8, 0=OK),
+      //              vx_body_cms(i16 +前/-后), vy_body_cms(i16 +左/-右), vz_body_cms(i16 +上/-下)
+      // state = state_flags & 0x0F:
+      //   0=IDLE, 1=RUNNING, 2=ARRIVED, 3=STOPPED, 4=REJECTED,
+      //   5=SETTLED_RESIDUAL, 6=STALLED_BLOCKED, 7=SENSOR_DEGRADED, 8=DIVERGING, 9=TIMED_OUT
+      // flags: 0x10=ARMED, 0x20=LOW_AGL_GUARD, 0x40=DWELL_VERIFIED, 0x80=EXT_V2_PRESENT
       if (payload.length >= 12 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x07) {
         const skillId = view.getUint8(2);
         const stateFlags = view.getUint8(3);
         const stateCode = stateFlags & 0x0F;
-        const STATE_NAMES = ['IDLE', 'RUNNING', 'ARRIVED', 'STOPPED', 'REJECTED'];
+        const STATE_NAMES = [
+          'IDLE',
+          'RUNNING',
+          'ARRIVED',
+          'STOPPED',
+          'REJECTED',
+          'SETTLED_RESIDUAL',
+          'STALLED_BLOCKED',
+          'SENSOR_DEGRADED',
+          'DIVERGING',
+          'TIMED_OUT'
+        ];
+        const hasV2 = payload.length >= 20 && (stateFlags & 0x80) !== 0;
+        const faultFlags = hasV2 ? view.getUint8(13) : null;
         return {
           isEr2ActionStatus: true,
+          protocolVersion: hasV2 ? 2 : 1,
           skillId,
           stateFlags,
           stateCode,
           state: STATE_NAMES[stateCode] || `UNKNOWN_${stateCode}`,
           armed: (stateFlags & 0x10) !== 0,
-          lowAglGuard: (stateFlags & 0x20) !== 0,
+          lowAglGuard: (stateFlags & 0x20) !== 0 || (faultFlags != null && (faultFlags & 0x80) !== 0),
+          dwellVerified: (stateFlags & 0x40) !== 0,
           remXCm: view.getInt16(4, true),
           remYCm: view.getInt16(6, true),
           remZCm: view.getInt16(8, true),
           remYawDdeg: view.getInt16(10, true),
-          remYawDeg: view.getInt16(10, true) / 10
+          remYawDeg: view.getInt16(10, true) / 10,
+          actionSeq: hasV2 ? view.getUint8(12) : null,
+          faultFlags,
+          vxBodyCms: hasV2 ? view.getInt16(14, true) : null,
+          vyBodyCms: hasV2 ? view.getInt16(16, true) : null,
+          vzBodyCms: hasV2 ? view.getInt16(18, true) : null
         };
       }
 

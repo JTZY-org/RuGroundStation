@@ -4,8 +4,10 @@
 
 import {
   ER2_ACTION_STATES,
+  ER2_CLOSURE_THRESHOLDS,
   ER2_SYSTEM_INSTRUCTION,
   ER2_TOOL_DECLARATIONS,
+  ER2_VERDICTS,
   buildEr2LandPayload,
   buildEr2TakeoffPayload,
   buildGimbalActionPayload,
@@ -18,6 +20,7 @@ import {
   buildYawTurnPayload,
   toHex
 } from './er2Protocol.js';
+import { runVerifiedMotionAction } from './er2ActionVerifier.js';
 import {
   DEFAULT_ER2_BASE_URL,
   DEFAULT_ER2_REST_MODEL,
@@ -41,12 +44,20 @@ export class Er2ActionWaiter {
     this.pending = null;
   }
 
-  waitForReceipt({ expectedSkillId = null, timeoutMs = 15000, signal = null } = {}) {
+  waitForReceipt({
+    expectedSkillId = null,
+    timeoutMs = 15000,
+    signal = null,
+    preActionSeq = null,
+    requireFreshEpoch = false,
+    minArrivalElapsedMs = 0
+  } = {}) {
     this.cancel('superseded');
     return new Promise((resolve) => {
       const startedAt = Date.now();
       let settled = false;
       let sawRunning = false;
+      let sawFreshSeq = false;
 
       const finish = (outcome) => {
         if (settled) return;
@@ -78,9 +89,26 @@ export class Er2ActionWaiter {
         finish,
         onReceipt: (receipt) => {
           if (!receipt || !receipt.isEr2ActionStatus) return;
+
+          // v2 action_seq epoch filter: ignore stale packets belonging to the previous command
+          if (receipt.protocolVersion === 2 && receipt.actionSeq != null && preActionSeq != null) {
+            if (receipt.actionSeq === preActionSeq) {
+              if (receipt.stateCode !== ER2_ACTION_STATES.STOPPED && receipt.stateCode !== ER2_ACTION_STATES.REJECTED) {
+                return;
+              }
+            } else {
+              sawFreshSeq = true;
+            }
+          }
+
           if (expectedSkillId != null && receipt.skillId !== expectedSkillId && receipt.skillId !== 0) {
-            // Allow STOPPED/REJECTED from any skill (e.g. 0xCF override)
-            if (receipt.stateCode !== ER2_ACTION_STATES.STOPPED && receipt.stateCode !== ER2_ACTION_STATES.REJECTED) {
+            // Allow safety/preemption terminal states from any skill (e.g. 0xCF override)
+            if (
+              receipt.stateCode !== ER2_ACTION_STATES.STOPPED &&
+              receipt.stateCode !== ER2_ACTION_STATES.REJECTED &&
+              receipt.stateCode !== ER2_ACTION_STATES.SENSOR_DEGRADED &&
+              receipt.stateCode !== ER2_ACTION_STATES.DIVERGING
+            ) {
               return;
             }
           }
@@ -96,7 +124,37 @@ export class Er2ActionWaiter {
           }
 
           if (receipt.stateCode === ER2_ACTION_STATES.ARRIVED) {
+            const elapsed = Date.now() - startedAt;
+            // v1 stale ARRIVED guard: if no v2 fresh seq and no RUNNING seen yet within minArrivalElapsedMs, ignore stale burst
+            if (requireFreshEpoch && !sawFreshSeq && !sawRunning && elapsed < minArrivalElapsedMs) {
+              return;
+            }
             finish({ status: 'ARRIVED', receipt });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.SETTLED_RESIDUAL) {
+            finish({ status: 'SETTLED_RESIDUAL', receipt, reason: '机端稳态残差收敛退出 (SETTLED_RESIDUAL)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.STALLED_BLOCKED) {
+            finish({ status: 'STALLED_BLOCKED', receipt, reason: '机端检测到受阻停滞并已刹停 (STALLED_BLOCKED)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.SENSOR_DEGRADED) {
+            finish({ status: 'SENSOR_DEGRADED', receipt, reason: '机端传感器/光流质量退化并已刹停 (SENSOR_DEGRADED)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.DIVERGING) {
+            finish({ status: 'DIVERGING', receipt, reason: '机端检测到误差发散并已刹停 (DIVERGING)' });
+            return;
+          }
+
+          if (receipt.stateCode === ER2_ACTION_STATES.TIMED_OUT) {
+            finish({ status: 'TIMED_OUT', receipt, reason: '机端动态动作超时并已刹停 (TIMED_OUT)' });
             return;
           }
 
@@ -214,12 +272,36 @@ export async function executeEr2ToolCall({
   captureFrame,
   allowAiTakeoff = false,
   onAnnotation,
+  onVerification,
   onPhaseChange,
-  signal
+  signal,
+  thresholds = ER2_CLOSURE_THRESHOLDS
 }) {
   const name = call?.name;
   const args = call?.args || {};
   const snapshot = getSnapshot ? getSnapshot() : {};
+
+  const runVerified = async ({ expectedSkillId, payload, cmdLabel }) => {
+    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, expectedSkillId);
+    const verified = await runVerifiedMotionAction({
+      toolName: name,
+      args,
+      expectedSkillId,
+      payload,
+      cmdLabel,
+      sendCmd31,
+      waiter,
+      getSnapshot,
+      captureFrame,
+      signal,
+      thresholds
+    });
+    const out = { cmdHex: toHex(payload), ...verified };
+    if (onVerification) {
+      onVerification({ toolName: name, skillId: expectedSkillId, updatedAt: Date.now(), ...out });
+    }
+    return out;
+  };
 
   if (name === 'annotate_objects') {
     const items = Array.isArray(args.items) ? args.items : [];
@@ -265,66 +347,54 @@ export async function executeEr2ToolCall({
       };
     }
     const payload = buildEr2TakeoffPayload(true);
-    const sent = sendCmd31(payload, 'ER2 自动解锁起飞悬停 (CB 01)');
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xCB);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xCB, timeoutMs: 12000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+    return runVerified({ expectedSkillId: 0xCB, payload, cmdLabel: 'ER2 自动解锁起飞悬停 (CB 01)' });
   }
 
   if (name === 'land') {
     const cancel = Boolean(args.cancel);
     const payload = buildEr2LandPayload(!cancel);
-    const sent = sendCmd31(payload, cancel ? 'ER2 取消降落 (B0 00)' : 'ER2 自主降落 (B0 01)');
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (cancel) return { ok: true, cmdHex: toHex(payload), status: 'LAND_CANCELLED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xB0);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xB0, timeoutMs: 25000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+    if (cancel) {
+      const sent = sendCmd31(payload, 'ER2 取消降落 (B0 00)');
+      return { ok: sent, cmdHex: toHex(payload), status: sent ? 'LAND_CANCELLED' : 'SEND_FAILED' };
+    }
+    return runVerified({ expectedSkillId: 0xB0, payload, cmdLabel: 'ER2 自主降落 (B0 01)' });
   }
 
   if (name === 'move_relative_4d') {
     const payload = buildPoseRel4dPayload(args);
-    const sent = sendCmd31(
+    return runVerified({
+      expectedSkillId: 0xD9,
       payload,
-      `ER2 4D位移 fwd=${args.forward_cm || 0} left=${args.left_cm || 0} up=${args.up_cm || 0} yaw=${args.yaw_cw_deg || 0}° (D9)`
-    );
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD9);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD9, timeoutMs: 18000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+      cmdLabel: `ER2 4D位移 fwd=${args.forward_cm || 0} left=${args.left_cm || 0} up=${args.up_cm || 0} yaw=${args.yaw_cw_deg || 0}° (D9)`
+    });
   }
 
   if (name === 'set_altitude') {
     const payload = buildSetAltitudePayload(args.alt_cm);
-    const sent = sendCmd31(payload, `ER2 目标定高 ${args.alt_cm}cm (D2)`);
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD2);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD2, timeoutMs: 15000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+    return runVerified({ expectedSkillId: 0xD2, payload, cmdLabel: `ER2 目标定高 ${args.alt_cm}cm (D2)` });
   }
 
   if (name === 'yaw_turn') {
     const payload = buildYawTurnPayload(args.mode, args.angle_deg, args.max_rate_dps);
-    const sent = sendCmd31(payload, `ER2 偏航转向 ${args.mode} ${args.angle_deg}° (D7)`);
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (args.mode === 'stop') return { ok: true, cmdHex: toHex(payload), status: 'YAW_STOPPED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD7);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD7, timeoutMs: 18000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+    if (args.mode === 'stop') {
+      const sent = sendCmd31(payload, 'ER2 停止偏航转向 (D7 00)');
+      return { ok: sent, cmdHex: toHex(payload), status: sent ? 'YAW_STOPPED' : 'SEND_FAILED' };
+    }
+    return runVerified({
+      expectedSkillId: 0xD7,
+      payload,
+      cmdLabel: `ER2 偏航转向 ${args.mode} ${args.angle_deg}° (D7)`
+    });
   }
 
   if (name === 'timed_velocity') {
     const payload = buildTimedVelocityPayload(args);
     const durMs = Math.max(50, Math.min(3000, Math.round(Number(args.duration_ms) || 500)));
-    const sent = sendCmd31(
+    return runVerified({
+      expectedSkillId: 0xD8,
       payload,
-      `ER2 定时速度 fwd=${args.forward_cms || 0} left=${args.left_cms || 0} up=${args.up_cms || 0} yaw=${args.yaw_cw_dps || 0} ${durMs}ms (D8)`
-    );
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xD8);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xD8, timeoutMs: durMs + 3000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+      cmdLabel: `ER2 定时速度 fwd=${args.forward_cms || 0} left=${args.left_cms || 0} up=${args.up_cms || 0} yaw=${args.yaw_cw_dps || 0} ${durMs}ms (D8)`
+    });
   }
 
   if (name === 'look_at_point') {
@@ -339,15 +409,17 @@ export async function executeEr2ToolCall({
         updatedAt: Date.now()
       });
     }
-    const sent = sendCmd31(payload, `ER2 画面对准 ${args.mode} pt=[${args.point?.[0]},${args.point?.[1]}] (DA)`);
-    if (!sent) return { ok: false, status: 'SEND_FAILED' };
     if (args.mode === 'lock_track') {
+      const sent = sendCmd31(payload, `ER2 画面对准 ${args.mode} pt=[${args.point?.[0]},${args.point?.[1]}] (DA)`);
+      if (!sent) return { ok: false, status: 'SEND_FAILED' };
       // Lock & track runs continuously on RK3566 at 33Hz/200Hz; return immediately after issuing.
       return { ok: true, cmdHex: toHex(payload), status: 'TRACKING_ENGAGED' };
     }
-    if (onPhaseChange) onPhaseChange(AGENT_PHASES.WAITING_ARRIVAL, 0xDA);
-    const receipt = await waiter.waitForReceipt({ expectedSkillId: 0xDA, timeoutMs: 18000, signal });
-    return { ok: receipt.status === 'ARRIVED', cmdHex: toHex(payload), ...receipt };
+    return runVerified({
+      expectedSkillId: 0xDA,
+      payload,
+      cmdLabel: `ER2 画面对准 ${args.mode} pt=[${args.point?.[0]},${args.point?.[1]}] (DA)`
+    });
   }
 
   if (name === 'adjust_track_distance') {
@@ -376,9 +448,11 @@ export async function runEr2RestTask({
   captureFrame,
   onEvent,
   onAnnotation,
+  onVerification,
   onPhaseChange,
   signal,
   maxSteps = 8,
+  thresholds = ER2_CLOSURE_THRESHOLDS,
   fetchImpl = globalThis.fetch
 }) {
   const contents = stripInlineImagesFromHistory(history);
@@ -404,6 +478,7 @@ export async function runEr2RestTask({
   contents.push({ role: 'user', parts: userParts });
 
   let finalReply = '';
+  let compensationRetriesUsed = 0;
   for (let step = 0; step < maxSteps; step++) {
     if (signal?.aborted) {
       if (onPhaseChange) onPhaseChange(AGENT_PHASES.STOPPED, 0);
@@ -494,12 +569,30 @@ export async function runEr2RestTask({
         captureFrame,
         allowAiTakeoff: Boolean(config.allowAiTakeoff),
         onAnnotation,
+        onVerification,
         onPhaseChange,
-        signal
+        signal,
+        thresholds
       });
 
       const { frame: explicitFrame, skipReobserve, ...cleanResult } = toolResult;
       if (!skipReobserve) allSkipReobserve = false;
+
+      // Track bounded compensation retry budget for soft non-arrivals
+      const isSoftRetryable =
+        toolResult.verdict === ER2_VERDICTS.SETTLED_RESIDUAL ||
+        toolResult.verdict === ER2_VERDICTS.VISUAL_UNVERIFIED ||
+        toolResult.verdict === ER2_VERDICTS.TELEMETRY_MISMATCH;
+      if (isSoftRetryable) {
+        compensationRetriesUsed += 1;
+        if (compensationRetriesUsed > (thresholds.maxCompensationRetries ?? 2)) {
+          cleanResult.retry_budget_exhausted = true;
+          cleanResult.actionHint = 'ABORT_AND_NOTIFY_PILOT';
+        }
+      } else if (toolResult.verdict === ER2_VERDICTS.VERIFIED_ARRIVED) {
+        compensationRetriesUsed = 0;
+      }
+
       if (onEvent) onEvent({ kind: 'tool_result', name: call.name, result: cleanResult, step: step + 1 });
 
       responseParts.push({
@@ -512,6 +605,10 @@ export async function runEr2RestTask({
       if (toolResult.status === 'ABORTED') {
         shouldHalt = true;
         haltReason = toolResult.reason || 'aborted';
+        break;
+      }
+      if (toolResult.isSafetyFault) {
+        // Stop remaining queued tool calls in this turn so ER 2 can immediately report the safety fault
         break;
       }
     }

@@ -1,4 +1,4 @@
-// ER 2 Embodied Control Protocol (Contract: er2-embodied-cmd31-v1)
+// ER 2 Embodied Control Protocol (Contract: er2-embodied-cmd31-v2, backward-compatible with v1)
 // All payloads are Little-Endian (<) inside MSP CMD 31 (0x1F).
 
 export const ER2_ACTION_STATES = {
@@ -6,7 +6,12 @@ export const ER2_ACTION_STATES = {
   RUNNING: 1,
   ARRIVED: 2,
   STOPPED: 3,
-  REJECTED: 4
+  REJECTED: 4,
+  SETTLED_RESIDUAL: 5,
+  STALLED_BLOCKED: 6,
+  SENSOR_DEGRADED: 7,
+  DIVERGING: 8,
+  TIMED_OUT: 9
 };
 
 export const ER2_STATE_LABELS = {
@@ -14,7 +19,77 @@ export const ER2_STATE_LABELS = {
   RUNNING: '执行中',
   ARRIVED: '已到位',
   STOPPED: '已急停',
-  REJECTED: '被拒绝'
+  REJECTED: '被拒绝',
+  SETTLED_RESIDUAL: '稳态残差收敛',
+  STALLED_BLOCKED: '受阻停滞',
+  SENSOR_DEGRADED: '传感器退化',
+  DIVERGING: '误差发散',
+  TIMED_OUT: '动作超时'
+};
+
+// Byte 13 fault_flags bitmap polarity (0x00 = ALL HEALTHY, bit=1 = fault active; bit0 reserved)
+export const ER2_FAULT_FLAGS = {
+  FAILSAFE_OR_DISARM: 0x02,
+  ACCEL_CLIPPED: 0x04,
+  VEL_HIGH: 0x08,
+  ATT_TILTED: 0x10,
+  POS_STALLED: 0x20,
+  POS_DIVERGING: 0x40,
+  SONAR_LOW_AGL: 0x80
+};
+
+export const ER2_VERDICTS = {
+  VERIFIED_ARRIVED: 'VERIFIED_ARRIVED',
+  SETTLED_RESIDUAL: 'SETTLED_RESIDUAL',
+  VISUAL_UNVERIFIED: 'VISUAL_UNVERIFIED',
+  TELEMETRY_MISMATCH: 'TELEMETRY_MISMATCH',
+  POST_ARRIVAL_DRIFT: 'POST_ARRIVAL_DRIFT',
+  STALLED_BLOCKED: 'STALLED_BLOCKED',
+  SENSOR_DEGRADED: 'SENSOR_DEGRADED',
+  DIVERGING_ABORT: 'DIVERGING_ABORT',
+  LOW_AGL_GUARD: 'LOW_AGL_GUARD',
+  TIMED_OUT: 'TIMED_OUT',
+  STOPPED: 'STOPPED',
+  REJECTED: 'REJECTED',
+  ABORTED: 'ABORTED'
+};
+
+export const ER2_VERDICT_LABELS = {
+  VERIFIED_ARRIVED: '已交叉验证到位',
+  SETTLED_RESIDUAL: '稳态残差收敛',
+  VISUAL_UNVERIFIED: '视觉未证实',
+  TELEMETRY_MISMATCH: '遥测位移矛盾',
+  POST_ARRIVAL_DRIFT: '到位后漂移急停',
+  STALLED_BLOCKED: '受阻停滞急停',
+  SENSOR_DEGRADED: '传感器退化急停',
+  DIVERGING_ABORT: '误差发散急停',
+  LOW_AGL_GUARD: '近地保护触发',
+  TIMED_OUT: '动作超时',
+  STOPPED: '已急停',
+  REJECTED: '机端拒绝',
+  ABORTED: '已中断'
+};
+
+export const ER2_SAFETY_FAULT_VERDICTS = new Set([
+  ER2_VERDICTS.POST_ARRIVAL_DRIFT,
+  ER2_VERDICTS.STALLED_BLOCKED,
+  ER2_VERDICTS.SENSOR_DEGRADED,
+  ER2_VERDICTS.DIVERGING_ABORT,
+  ER2_VERDICTS.LOW_AGL_GUARD
+]);
+
+export const ER2_CLOSURE_THRESHOLDS = {
+  postVerifyDelayMs: 220,
+  maxPostTiltDeg: 6.0,
+  maxPostVarioCms: 18,
+  maxCompensationRetries: 2,
+  minTextureStdDev: 8.0,
+  minSceneDiffScore: 0.016,
+  maxPostStillDiffScore: 0.055,
+  maxPostStillShiftPx: 1.5,
+  minSignificantMoveCm: 40,
+  minSignificantYawDeg: 15,
+  minSignificantAltCm: 25
 };
 
 export const ER2_SKILL_LABELS = {
@@ -459,4 +534,11 @@ Safety & Coordinate Rules:
    - When calling look_at_point for physical aiming, include label and optional box_2d [ymin, xmin, ymax, xmax] so the pilot sees your visual anchor on the HUD.
 4. Keep single-step motions conservative and safe (typically 30..150 cm per step) and re-observe after ARRIVED before moving further.
 5. If an action returns LOW_AGL_GUARD, REJECTED, or STOPPED, do not retry blindly; explain the safety condition concisely to the pilot and hover.
-6. Reply concisely in Chinese unless the pilot writes in another language.`;
+6. Live telemetry is continuously synced into context via [STATE ...] lines and tool responses. Use that synced state directly for spatial estimation and closed-loop correction instead of redundantly calling get_drone_state.
+7. During [CONTINUOUS_TICK] loops: refresh visual markers via annotate_objects, recompute distance/offset from the latest frame + [STATE], issue a small conservative correction only if needed (and armed), and reply in one brief sentence.
+8. Closed-loop verification rules: every motion tool returns a structured verification report (verdict, residual, observed_delta, visual_check, action_hint).
+   - Only treat a physical step as confirmed when verdict is VERIFIED_ARRIVED; still inspect the fresh post-action image to judge whether the semantic goal is reached.
+   - On SETTLED_RESIDUAL, inspect residual + fresh image: accept if semantically close enough, otherwise issue at most 1-2 smaller compensation micro-steps (respect retry budget).
+   - On VISUAL_UNVERIFIED or TELEMETRY_MISMATCH, NEVER claim the move succeeded blindly; inspect the fresh image carefully and either probe cautiously or report the discrepancy to the pilot.
+   - On STALLED_BLOCKED, POST_ARRIVAL_DRIFT, DIVERGING_ABORT, SENSOR_DEGRADED, or LOW_AGL_GUARD, DO NOT retry blindly; explain the physical safety fault to the pilot and stay hovered.
+9. Reply concisely in Chinese unless the pilot writes in another language.`;

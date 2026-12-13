@@ -159,8 +159,10 @@ export class GeminiEr2LiveSession {
     onText,
     onInputTranscript,
     onToolCall,
+    onToolCallCancellation,
     onTurnComplete,
     onInterrupted,
+    onGoAway,
     onError,
     onClose,
     WebSocketImpl = globalThis.WebSocket
@@ -175,8 +177,10 @@ export class GeminiEr2LiveSession {
     this.onText = onText;
     this.onInputTranscript = onInputTranscript;
     this.onToolCall = onToolCall;
+    this.onToolCallCancellation = onToolCallCancellation;
     this.onTurnComplete = onTurnComplete;
     this.onInterrupted = onInterrupted;
+    this.onGoAway = onGoAway;
     this.onError = onError;
     this.onClose = onClose;
     this.WebSocketImpl = WebSocketImpl;
@@ -225,6 +229,14 @@ export class GeminiEr2LiveSession {
           : (event.data instanceof Blob ? await event.data.text() : new TextDecoder().decode(event.data));
         const msg = JSON.parse(text);
 
+        if (msg.error && this.onError) {
+          this.onError(new Error(msg.error.message || JSON.stringify(msg.error)));
+        }
+
+        if (msg.goAway && this.onGoAway) {
+          this.onGoAway(msg.goAway);
+        }
+
         if (msg.setupComplete) {
           this.isSetupDone = true;
           if (this.onReady) this.onReady();
@@ -233,6 +245,10 @@ export class GeminiEr2LiveSession {
 
         if (msg.toolCall?.functionCalls?.length) {
           if (this.onToolCall) this.onToolCall(msg.toolCall.functionCalls);
+        }
+
+        if (msg.toolCallCancellation?.ids?.length && this.onToolCallCancellation) {
+          this.onToolCallCancellation(msg.toolCallCancellation.ids);
         }
 
         const inTranscript = msg.serverContent?.inputTranscription?.text;
@@ -244,14 +260,22 @@ export class GeminiEr2LiveSession {
           this.onInterrupted();
         }
 
+        // gemini-robotics-er-2-streaming-preview 可能把文本回复放在 modelTurn.parts 或 outputTranscription.text
+        let chunk = '';
         const parts = msg.serverContent?.modelTurn?.parts;
         if (Array.isArray(parts)) {
-          const chunk = parts
+          chunk = parts
             .filter((p) => typeof p?.text === 'string' && !p?.thought)
             .map((p) => p.text)
             .join('');
-          if (chunk && this.onText) this.onText(chunk);
         }
+        if (!chunk) {
+          const outTranscript = msg.serverContent?.outputTranscription?.text;
+          if (typeof outTranscript === 'string' && outTranscript) {
+            chunk = outTranscript;
+          }
+        }
+        if (chunk && this.onText) this.onText(chunk);
 
         if (msg.serverContent?.turnComplete) {
           if (this.onTurnComplete) this.onTurnComplete(msg.usageMetadata || null);
@@ -273,6 +297,8 @@ export class GeminiEr2LiveSession {
 
   sendVideoFrame(base64Jpeg) {
     if (!this.ws || this.ws.readyState !== 1 || !this.isSetupDone || !base64Jpeg) return false;
+    // 高帧率背压保护：若 WS 发送缓冲区积压 > 256KB 则跳过本帧，避免弱网堆积导致延迟雪崩
+    if (typeof this.ws.bufferedAmount === 'number' && this.ws.bufferedAmount > 262144) return false;
     this.ws.send(JSON.stringify({
       realtimeInput: {
         video: { mimeType: 'image/jpeg', data: base64Jpeg }
@@ -305,6 +331,18 @@ export class GeminiEr2LiveSession {
       clientContent: {
         turns: [{ role: 'user', parts: [{ text }] }],
         turnComplete: true
+      }
+    }));
+    return true;
+  }
+
+  // 静默注入实时遥测/状态上下文（turnComplete=false 不触发模型主动打断或多余回复）
+  sendSilentContext(text) {
+    if (!this.ws || this.ws.readyState !== 1 || !this.isSetupDone || !text) return false;
+    this.ws.send(JSON.stringify({
+      clientContent: {
+        turns: [{ role: 'user', parts: [{ text }] }],
+        turnComplete: false
       }
     }));
     return true;

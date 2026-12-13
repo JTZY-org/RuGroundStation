@@ -80,7 +80,8 @@ const MOTOR_STATUS_STALE_MS = 1000;
 const BOX_STATUS_STALE_MS = 1000;
 const TARGET_LOCK_STALE_MS = 1200;
 const ER2_ACTION_STALE_MS = 3000;
-const MAX_CMD31_DRAIN_BURST = 6;
+const MAX_CMD31_DRAIN_BURST = 2;
+const POLL_ROUND_MIN_INTERVAL_MS = 10; // 每圈最短 10ms (~90-100Hz)，吃满天空端 90fps 且避免 H3/浏览器空转
 
 const pwmToPercent = (pwm) => {
   if (pwm == null || !Number.isFinite(pwm)) return 0;
@@ -211,8 +212,7 @@ export function MspDashboard({
   const [targetLock, setTargetLock] = useState(null);
   const [er2ActionStatus, setEr2ActionStatus] = useState(null);
   const latestYoloRef = useRef([]);
-  const telemetryRef = useRef(telemetry);
-  telemetryRef.current = telemetry;
+  const telemetryRef = useRef({ ...telemetry });
   const targetLockRef = useRef(targetLock);
   targetLockRef.current = targetLock;
   const er2ActionStatusRef = useRef(er2ActionStatus);
@@ -246,24 +246,27 @@ export function MspDashboard({
     return () => clearInterval(id);
   }, []);
 
-  // 遥测轮询序列
+  // 遥测轮询序列：核心高频遥测每圈必查，低频 GPS / 图传码率按圈分频，避免 CMD 31 饿死飞控姿态/高度刷新
   const pollCycle = useRef([
-    MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
-    MSP_COMMANDS.MSP_STATUS,
-    MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
     MSP_COMMANDS.MSP_ATTITUDE,
     MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
-    MSP_COMMANDS.MSP_ANALOG,
-    MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
     MSP_COMMANDS.MSP_ALTITUDE,
+    MSP_COMMANDS.MSP_STATUS,
     MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
+    MSP_COMMANDS.MSP_ANALOG,
+  ]);
+  const slowPollCycle = useRef([
     MSP_COMMANDS.MSP_RAW_GPS,
-    MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE,
     MSP_COMMANDS.MSP_RU_VIDEO_INFO,
   ]);
   const currentPollIndex = useRef(0);
+  const pollRoundRef = useRef(0);
+  const roundStartTsRef = useRef(0);
+  const activePollCmdRef = useRef(null);
   const cmd31DrainCountRef = useRef(0);
   const pollTimerRef = useRef(null);
+  const pollPaceTimerRef = useRef(null);
+  const telemetryRafRef = useRef(null);
   const isPollingRef = useRef(false);
   const wsRef = useRef(null);
   const yawThrottleTimerRef = useRef(null);
@@ -502,17 +505,52 @@ export function MspDashboard({
   }, [registerSelectTargetHandler, selectTargetTrack]);
 
   // 轮询调度
+  const advancePollCursor = useCallback(() => {
+    cmd31DrainCountRef.current = 0;
+    const baseLen = pollCycle.current.length;
+    const hasSlowSlot = pollRoundRef.current % 2 === 1;
+    const totalLen = hasSlowSlot ? baseLen + 1 : baseLen;
+    if (currentPollIndex.current + 1 < totalLen) {
+      currentPollIndex.current += 1;
+      return false;
+    }
+    currentPollIndex.current = 0;
+    pollRoundRef.current += 1;
+    return true;
+  }, []);
+
   const pollNext = useCallback(() => {
     if (!isPollingRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (pollPaceTimerRef.current) {
+      clearTimeout(pollPaceTimerRef.current);
+      pollPaceTimerRef.current = null;
+    }
+    if (currentPollIndex.current === 0 && cmd31DrainCountRef.current === 0) {
+      roundStartTsRef.current = performance.now();
+    }
     pollTimerRef.current = setTimeout(() => {
-      currentPollIndex.current = (currentPollIndex.current + 1) % pollCycle.current.length;
+      advancePollCursor();
       pollNext();
     }, 60);
 
-    const cmd = pollCycle.current[currentPollIndex.current];
+    const baseLen = pollCycle.current.length;
+    const cmd = currentPollIndex.current < baseLen
+      ? pollCycle.current[currentPollIndex.current]
+      : slowPollCycle.current[Math.floor(pollRoundRef.current / 2) % slowPollCycle.current.length];
+    activePollCmdRef.current = cmd;
     sendCommand(cmd);
-  }, [sendCommand]);
+  }, [advancePollCursor, sendCommand]);
+
+  const scheduleTelemetryFlush = useCallback(() => {
+    if (telemetryRafRef.current != null) return;
+    telemetryRafRef.current = requestAnimationFrame(() => {
+      telemetryRafRef.current = null;
+      const snapshot = { ...telemetryRef.current };
+      setTelemetry(snapshot);
+      if (onTelemetryUpdate) onTelemetryUpdate(snapshot);
+    });
+  }, [onTelemetryUpdate]);
 
   const handleMessage = useCallback((event) => {
     const frame = parseMSPFrame(event.data);
@@ -545,43 +583,78 @@ export function MspDashboard({
         } else if (decoded.rawHex) {
           addLog(`机端CMD31 [${decoded.rawHex}]`, 'rx');
         }
-      }
-
-      setTelemetry(prev => {
-        const next = { ...prev };
+      } else if (
+        frame.command === MSP_COMMANDS.MSP_STATUS ||
+        frame.command === MSP_COMMANDS.MSP_ATTITUDE ||
+        frame.command === MSP_COMMANDS.MSP_ANALOG ||
+        frame.command === MSP_COMMANDS.MSP_ALTITUDE ||
+        frame.command === MSP_COMMANDS.MSP_RAW_GPS ||
+        frame.command === MSP_COMMANDS.MSP_RU_VIDEO_INFO
+      ) {
+        const cur = telemetryRef.current;
+        let changed = false;
         if (frame.command === MSP_COMMANDS.MSP_STATUS) {
-          next.armed = decoded.isArmed;
-          next.cycleTime = decoded.cycleTime;
-          next.activeSensors = decoded.activeSensors;
+          if (cur.armed !== decoded.isArmed || cur.cycleTime !== decoded.cycleTime || cur.activeSensors !== decoded.activeSensors) {
+            cur.armed = decoded.isArmed;
+            cur.cycleTime = decoded.cycleTime;
+            cur.activeSensors = decoded.activeSensors;
+            changed = true;
+          }
         } else if (frame.command === MSP_COMMANDS.MSP_ATTITUDE) {
-          next.roll = decoded.roll;
-          next.pitch = decoded.pitch;
-          next.yaw = decoded.yaw;
+          if (cur.roll !== decoded.roll || cur.pitch !== decoded.pitch || cur.yaw !== decoded.yaw) {
+            cur.roll = decoded.roll;
+            cur.pitch = decoded.pitch;
+            cur.yaw = decoded.yaw;
+            changed = true;
+          }
         } else if (frame.command === MSP_COMMANDS.MSP_ANALOG) {
-          next.batteryVoltage = decoded.batteryVoltage;
-          next.amperage = decoded.amperage;
-          next.mAhDrawn = decoded.mAhDrawn;
-          next.rssi = decoded.rssi;
+          if (
+            cur.batteryVoltage !== decoded.batteryVoltage ||
+            cur.amperage !== decoded.amperage ||
+            cur.mAhDrawn !== decoded.mAhDrawn ||
+            cur.rssi !== decoded.rssi
+          ) {
+            cur.batteryVoltage = decoded.batteryVoltage;
+            cur.amperage = decoded.amperage;
+            cur.mAhDrawn = decoded.mAhDrawn;
+            cur.rssi = decoded.rssi;
+            changed = true;
+          }
         } else if (frame.command === MSP_COMMANDS.MSP_ALTITUDE) {
-          next.altitudeM = decoded.estimatedAltitude;
-          next.varioCmS = decoded.varioSpeed;
+          if (cur.altitudeM !== decoded.estimatedAltitude || cur.varioCmS !== decoded.varioSpeed) {
+            cur.altitudeM = decoded.estimatedAltitude;
+            cur.varioCmS = decoded.varioSpeed;
+            changed = true;
+          }
         } else if (frame.command === MSP_COMMANDS.MSP_RAW_GPS) {
-          next.gpsFix = decoded.gpsFix;
-          next.numSat = decoded.numSat;
-          next.lat = decoded.lat;
-          next.lon = decoded.lon;
-          next.gpsAlt = decoded.alt;
+          if (
+            cur.gpsFix !== decoded.gpsFix ||
+            cur.numSat !== decoded.numSat ||
+            cur.lat !== decoded.lat ||
+            cur.lon !== decoded.lon ||
+            cur.gpsAlt !== decoded.alt
+          ) {
+            cur.gpsFix = decoded.gpsFix;
+            cur.numSat = decoded.numSat;
+            cur.lat = decoded.lat;
+            cur.lon = decoded.lon;
+            cur.gpsAlt = decoded.alt;
+            changed = true;
+          }
         } else if (frame.command === MSP_COMMANDS.MSP_RU_VIDEO_INFO) {
-          next.bitrateKbps = decoded.bitrateKbps;
+          if (cur.bitrateKbps !== decoded.bitrateKbps) {
+            cur.bitrateKbps = decoded.bitrateKbps;
+            changed = true;
+          }
         }
-        if (onTelemetryUpdate) onTelemetryUpdate(next);
-        return next;
-      });
+        if (changed) scheduleTelemetryFlush();
+      }
     }
 
-    if (isPollingRef.current && frame.command === pollCycle.current[currentPollIndex.current]) {
+    if (isPollingRef.current && frame.command === activePollCmdRef.current) {
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
-      // GClient 每次 CMD 31 轮询仅出队 1 帧；收到非空包时连续排空队列（最多 MAX_CMD31_DRAIN_BURST 帧），避免电机/YOLO/跟踪帧积压
+      // GClient 每次 CMD 31 轮询仅出队 1 帧；限制单次最多额外连抽 MAX_CMD31_DRAIN_BURST 帧，兼顾 YOLO 与飞控遥测高刷
+      let wrappedRound = false;
       if (
         frame.command === MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE &&
         frame.payloadSize > 0 &&
@@ -589,12 +662,23 @@ export function MspDashboard({
       ) {
         cmd31DrainCountRef.current += 1;
       } else {
-        cmd31DrainCountRef.current = 0;
-        currentPollIndex.current = (currentPollIndex.current + 1) % pollCycle.current.length;
+        wrappedRound = advancePollCursor();
       }
-      setTimeout(pollNext, 0);
+      if (wrappedRound) {
+        const elapsed = performance.now() - roundStartTsRef.current;
+        const waitMs = POLL_ROUND_MIN_INTERVAL_MS - elapsed;
+        if (waitMs > 1) {
+          pollPaceTimerRef.current = setTimeout(() => {
+            pollPaceTimerRef.current = null;
+            pollNext();
+          }, Math.ceil(waitMs));
+          return;
+        }
+      }
+      // 一圈内使用微任务零延迟连发，避免浏览器 4ms 嵌套定时器钳制
+      queueMicrotask(pollNext);
     }
-  }, [addLog, onTargetLockUpdate, onTelemetryUpdate, onYoloBoxUpdate, pollNext]);
+  }, [addLog, advancePollCursor, onTargetLockUpdate, onYoloBoxUpdate, pollNext, scheduleTelemetryFlush]);
 
   const connectAttemptRef = useRef(0);
   const probeTimerRef = useRef(null);
@@ -668,6 +752,9 @@ export function MspDashboard({
         addLog(`GCS 已连接 ${url}`, 'success');
         isPollingRef.current = true;
         currentPollIndex.current = 0;
+        pollRoundRef.current = 0;
+        cmd31DrainCountRef.current = 0;
+        activePollCmdRef.current = null;
         pollNext();
       };
       ws.onmessage = handleMessage;
@@ -698,6 +785,14 @@ export function MspDashboard({
     connectAttemptRef.current += 1;
     isPollingRef.current = false;
     if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (pollPaceTimerRef.current) {
+      clearTimeout(pollPaceTimerRef.current);
+      pollPaceTimerRef.current = null;
+    }
+    if (telemetryRafRef.current != null) {
+      cancelAnimationFrame(telemetryRafRef.current);
+      telemetryRafRef.current = null;
+    }
     if (probeTimerRef.current) {
       clearTimeout(probeTimerRef.current);
       probeTimerRef.current = null;
@@ -734,13 +829,20 @@ export function MspDashboard({
       active_mode: lk?.activeModeName || 'NONE',
       locked_track_id: lk?.selected ? lk.selectedTrackId : 0,
       er2_action: act ? {
+        protocol_version: act.protocolVersion || 1,
         skill_id: act.skillId,
         state: act.state,
         low_agl_guard: act.lowAglGuard,
+        dwell_verified: Boolean(act.dwellVerified),
         rem_x_cm: act.remXCm,
         rem_y_cm: act.remYCm,
         rem_z_cm: act.remZCm,
-        rem_yaw_deg: act.remYawDeg
+        rem_yaw_deg: act.remYawDeg,
+        action_seq: act.actionSeq ?? null,
+        fault_flags: act.faultFlags ?? null,
+        vx_body_cms: act.vxBodyCms ?? null,
+        vy_body_cms: act.vyBodyCms ?? null,
+        vz_body_cms: act.vzBodyCms ?? null
       } : null,
       yolo_targets: (latestYoloRef.current || []).slice(0, 6).map((b) => ({
         track_id: b.trackId,

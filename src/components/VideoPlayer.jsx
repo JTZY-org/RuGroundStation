@@ -890,14 +890,61 @@ export function VideoPlayer({
     };
   }, [isPlaying, isFlipped]);
 
-  // Register low-overhead offscreen 768x432 JPEG frame capture for Gemini Robotics-ER 2
+  // Register low-overhead offscreen 768x432 JPEG & optional 64x36 grayscale luma capture for Gemini Robotics-ER 2
   useEffect(() => {
     if (!registerFrameCaptureHandler) return;
-    const captureJpegFrame = ({ width = 768, height = 432, quality = 0.62 } = {}) => {
+    let lumaCanvas = null;
+    const captureLumaGrid = (video, lumaW, lumaH) => {
+      if (!lumaCanvas) lumaCanvas = document.createElement('canvas');
+      if (lumaCanvas.width !== lumaW || lumaCanvas.height !== lumaH) {
+        lumaCanvas.width = lumaW;
+        lumaCanvas.height = lumaH;
+      }
+      const lctx = lumaCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+      if (!lctx) return null;
+      lctx.save();
+      if (isFlippedRef.current) {
+        lctx.translate(lumaW, lumaH);
+        lctx.rotate(Math.PI);
+      }
+      lctx.drawImage(video, 0, 0, lumaW, lumaH);
+      lctx.restore();
+      const rgba = lctx.getImageData(0, 0, lumaW, lumaH).data;
+      const grid = new Uint8Array(lumaW * lumaH);
+      for (let i = 0, j = 0; i < grid.length; i++, j += 4) {
+        grid[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+      }
+      return grid;
+    };
+
+    const captureJpegFrame = ({
+      width = 768,
+      height = 432,
+      quality = 0.62,
+      lumaOnly = false,
+      includeLumaGrid = false,
+      lumaWidth = 64,
+      lumaHeight = 36
+    } = {}) => {
       const video = videoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
         return null;
       }
+      const videoCurrentTime = Number.isFinite(video.currentTime) ? video.currentTime : null;
+
+      if (lumaOnly) {
+        const lumaGrid = captureLumaGrid(video, lumaWidth, lumaHeight);
+        if (!lumaGrid) return null;
+        return {
+          lumaGrid,
+          lumaWidth,
+          lumaHeight,
+          videoCurrentTime,
+          flipped: Boolean(isFlippedRef.current),
+          ts: Date.now()
+        };
+      }
+
       let canvas = captureCanvasRef.current;
       if (!canvas) {
         canvas = document.createElement('canvas');
@@ -926,6 +973,8 @@ export function VideoPlayer({
         mimeType: 'image/jpeg',
         width,
         height,
+        videoCurrentTime,
+        lumaGrid: includeLumaGrid ? captureLumaGrid(video, lumaWidth, lumaHeight) : undefined,
         flipped: Boolean(isFlippedRef.current),
         ts: Date.now()
       };

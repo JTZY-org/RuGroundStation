@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { ER2_SKILL_LABELS, ER2_STATE_LABELS } from '../utils/er2Protocol';
+import { ER2_SKILL_LABELS, ER2_STATE_LABELS, ER2_VERDICT_LABELS } from '../utils/er2Protocol';
+import { decodeFaultFlagsList } from '../utils/er2ActionVerifier';
 import { AGENT_PHASES } from '../utils/er2AgentCore';
 import './Er2ControlPanel.css';
 
@@ -41,8 +42,13 @@ export function Er2ControlPanel({
     liveMicOn,
     liveMicLevel,
     liveFramesSent,
+    liveStateSyncs,
     ttsEnabled,
     setTtsEnabled,
+    continuousTask,
+    lastVerification,
+    startContinuousTask,
+    stopContinuousTask,
     testState,
     sendPrompt,
     startLiveSession,
@@ -67,14 +73,14 @@ export function Er2ControlPanel({
   // Global Esc shortcut for E-Stop while ER 2 is active
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && (isRunning || liveConnected)) {
+      if (e.key === 'Escape' && (isRunning || liveConnected || continuousTask?.active)) {
         e.preventDefault();
         triggerEStop(clearLockOnEstop);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [clearLockOnEstop, isRunning, liveConnected, triggerEStop]);
+  }, [clearLockOnEstop, continuousTask?.active, isRunning, liveConnected, triggerEStop]);
 
   const handleSubmit = (e) => {
     e?.preventDefault();
@@ -82,6 +88,25 @@ export function Er2ControlPanel({
     if (!text) return;
     setInputText('');
     sendPrompt(text);
+  };
+
+  const latestUserPrompt = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.kind === 'user' && messages[i]?.text) {
+        return String(messages[i].text).replace(/^🎙️\s*/, '').trim();
+      }
+    }
+    return '';
+  })();
+
+  const handleToggleContinuous = () => {
+    if (continuousTask?.active) {
+      stopContinuousTask();
+      return;
+    }
+    const text = inputText.trim() || latestUserPrompt || '持续观察画面中的主要目标，刷新标记并汇报最新距离与状态偏差';
+    if (inputText.trim()) setInputText('');
+    startContinuousTask(text);
   };
 
   const toggleVoiceInput = () => {
@@ -126,7 +151,7 @@ export function Er2ControlPanel({
         <div className="er2-status-group">
           <span className={`er2-phase-badge phase-${phase.toLowerCase()}`}>
             {(isRunning || liveConnected) && <span className="er2-pulse" />}
-            {liveConnected ? `Live 在线 (${liveFramesSent}帧)` : (PHASE_LABELS[phase] || phase)}
+            {liveConnected ? `Live 在线 (${liveFramesSent}帧 · ${liveStateSyncs}同步)` : (PHASE_LABELS[phase] || phase)}
           </span>
           <div className="er2-mode-switch" role="group" aria-label="调用模式">
             <button
@@ -200,7 +225,9 @@ export function Er2ControlPanel({
       {/* 0xFD 0x07 实时动作回执 HUD */}
       <div className="er2-receipt-strip">
         <div className="er2-receipt-cell">
-          <span className="label">机端动作 (0xFD 0x07)</span>
+          <span className="label">
+            机端动作 (0xFD 0x07{er2ActionFresh && er2ActionStatus?.protocolVersion === 2 ? ` v2 #${er2ActionStatus.actionSeq}` : ''})
+          </span>
           <span className="val">{receiptSkillLabel} · {receiptStateLabel}</span>
         </div>
         <div className="er2-receipt-cell">
@@ -212,9 +239,15 @@ export function Er2ControlPanel({
           </span>
         </div>
         <div className="er2-receipt-cell">
-          <span className="label">剩余偏航 ΔYaw</span>
+          <span className="label">
+            {er2ActionFresh && er2ActionStatus?.protocolVersion === 2 ? 'ΔYaw · 机体系速度 (X/Y/Z)' : '剩余偏航 ΔYaw'}
+          </span>
           <span className="val">
-            {er2ActionFresh && er2ActionStatus ? `${er2ActionStatus.remYawDeg.toFixed(1)}°` : '—'}
+            {er2ActionFresh && er2ActionStatus
+              ? (er2ActionStatus.protocolVersion === 2
+                  ? `${er2ActionStatus.remYawDeg.toFixed(1)}° · (${er2ActionStatus.vxBodyCms}/${er2ActionStatus.vyBodyCms}/${er2ActionStatus.vzBodyCms})cm/s`
+                  : `${er2ActionStatus.remYawDeg.toFixed(1)}°`)
+              : '—'}
           </span>
         </div>
         <div className="er2-receipt-cell">
@@ -224,6 +257,45 @@ export function Er2ControlPanel({
           </span>
         </div>
       </div>
+
+      {/* Phase A 闭环验收裁决与 4 门灯 */}
+      {(lastVerification || (er2ActionFresh && er2ActionStatus?.protocolVersion === 2 && er2ActionStatus.faultFlags > 0)) && (() => {
+        const v = lastVerification;
+        const vLevel = v?.ok ? 'ok' : (v?.isSafetyFault ? 'danger' : 'warn');
+        const gateCls = (val) => (val === true ? 'pass' : (val === false ? 'fail' : 'na'));
+        const activeFaults = er2ActionFresh && er2ActionStatus?.protocolVersion === 2
+          ? decodeFaultFlagsList(er2ActionStatus.faultFlags)
+          : (v?.skyV2?.faults || []);
+        return (
+          <div className={`er2-verify-strip level-${vLevel}`}>
+            <div className="er2-verify-main">
+              {v ? (
+                <span className={`er2-verdict-pill ${vLevel}`}>
+                  {v.ok ? '✅' : (v.isSafetyFault ? '🛑' : '⚠️')} {ER2_VERDICT_LABELS[v.verdict] || v.verdict}
+                  {v.autoBraked ? ' · 已自动 0xCF' : ''}
+                </span>
+              ) : (
+                <span className="er2-verdict-pill warn">🛡️ 安全护栏告警</span>
+              )}
+              {v?.gates && (
+                <div className="er2-gate-pills">
+                  <span className={`er2-gate-pill ${gateCls(v.gates.skyReceipt)}`}>机端五门</span>
+                  <span className={`er2-gate-pill ${gateCls(v.gates.imuStable)}`}>IMU平衡</span>
+                  <span className={`er2-gate-pill ${gateCls(v.gates.telemetryMatch)}`}>里程一致</span>
+                  <span className={`er2-gate-pill ${gateCls(v.gates.visualCheck)}`}>视觉校验</span>
+                </div>
+              )}
+            </div>
+            {activeFaults.length > 0 && (
+              <div className="er2-fault-chips">
+                {activeFaults.map((f) => (
+                  <span key={f} className="er2-fault-chip">{f}</span>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* 可折叠配置抽屉 */}
       {showSettings && (
@@ -274,14 +346,14 @@ export function Er2ControlPanel({
             </label>
 
             <label className="er2-field">
-              <span>Live 抽帧频率 (FPS)</span>
+              <span>Live 抽帧频率 (FPS，最高 10)</span>
               <input
                 type="number"
                 min={0.5}
-                max={2}
+                max={10}
                 step={0.5}
                 value={config.frameFps}
-                onChange={(e) => updateConfig({ frameFps: Number(e.target.value) || 1 })}
+                onChange={(e) => updateConfig({ frameFps: Math.max(0.5, Math.min(10, Number(e.target.value) || 1)) })}
               />
             </label>
 
@@ -294,6 +366,18 @@ export function Er2ControlPanel({
                 step={256}
                 value={config.thinkingBudget}
                 onChange={(e) => updateConfig({ thinkingBudget: Number(e.target.value) || 0 })}
+              />
+            </label>
+
+            <label className="er2-field">
+              <span>持续任务周期 (秒，最短 0.2s)</span>
+              <input
+                type="number"
+                min={0.2}
+                max={10}
+                step={0.1}
+                value={config.continuousIntervalSec ?? 2}
+                onChange={(e) => updateConfig({ continuousIntervalSec: Math.max(0.2, Math.min(10, Number(e.target.value) || 2)) })}
               />
             </label>
           </div>
@@ -332,6 +416,19 @@ export function Er2ControlPanel({
               </span>
             )}
           </div>
+        </div>
+      )}
+
+      {/* 持续纠偏 / 持续监测运行条 */}
+      {continuousTask?.active && (
+        <div className="er2-continuous-banner">
+          <span className="er2-continuous-info">
+            <span className="er2-pulse" />
+            持续任务中 · 第 {continuousTask.tickCount} 轮 (每 {config.continuousIntervalSec ?? 2}s) · {continuousTask.goal}
+          </span>
+          <button type="button" className="er2-btn-sm danger" onClick={() => stopContinuousTask()}>
+            ⏹ 停止持续
+          </button>
         </div>
       )}
 
@@ -400,10 +497,32 @@ export function Er2ControlPanel({
           className="er2-text-input"
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
-          placeholder={isRunning ? 'ER 2 执行中，按 Esc 或点急停可随时中断…' : '输入具身控制自然语言指令…'}
+          placeholder={
+            isRunning
+              ? 'ER 2 执行中，按 Esc 或点急停可随时中断…'
+              : (config.mode === 'live' && liveConnected
+                ? 'Live 已连接，可直接打字或开麦对话…'
+                : '输入具身控制自然语言指令…')
+          }
         />
         <button type="submit" className="er2-send-btn" disabled={(config.mode === 'rest' && isRunning) || !inputText.trim()}>
           发送
+        </button>
+        <button
+          type="button"
+          className={`er2-cont-btn ${continuousTask?.active ? 'running' : ''}`}
+          onClick={handleToggleContinuous}
+          title={
+            continuousTask?.active
+              ? '停止当前持续纠偏/标记任务'
+              : (inputText.trim()
+                ? '以输入框内容启动持续纠偏/标记任务'
+                : (latestUserPrompt
+                  ? `沿用上一条指令启动持续任务：${latestUserPrompt}`
+                  : '启动持续视觉监测与状态汇报'))
+          }
+        >
+          {continuousTask?.active ? '⏹ 停持续' : '🔄 持续'}
         </button>
         {messages.length > 0 && (
           <button type="button" className="er2-clear-btn" onClick={clearHistory} title="清空对话">

@@ -302,6 +302,36 @@ const fastThresholds = {
   assert.equal(resDegraded.verdict, ER2_VERDICTS.SENSOR_DEGRADED);
   assert.equal(resDegraded.isSafetyFault, true);
   assert.deepEqual(resDegraded.skyV2.faults, ['ACCEL_CLIPPED']);
+  assert.equal(resDegraded.reason.includes('光流'), false);
+  assert.equal(resDegraded.reason.includes('ACCEL_CLIPPED'), true);
+}
+
+// 7b. Landing (0xB0) passing <25cm AGL (lowAglGuard=true) must NOT abort prematurely; waits for ARRIVED
+{
+  const waiter = new Er2ActionWaiter();
+  const snap = { armed: 'ARMED', er2_action: { action_seq: 42 } };
+  const resLand = await executeEr2ToolCall({
+    call: { name: 'land', args: { cancel: false } },
+    sendCmd31: () => {
+      setTimeout(() => {
+        // Descending at 18cm AGL with lowAglGuard=true -> must continue waiting
+        waiter.onActionStatus(decodeMSPPayload(MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE, makeV2ReceiptBuf({
+          skillId: 0xB0, stateCode: 1, actionSeq: 43, lowAgl: true, remZ: 18, vzBodyCms: -56
+        })));
+        setTimeout(() => {
+          waiter.onActionStatus(decodeMSPPayload(MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE, makeV2ReceiptBuf({
+            skillId: 0xB0, stateCode: 2, actionSeq: 43, lowAgl: true, remZ: 0, vzBodyCms: 0
+          })));
+        }, 15);
+      }, 10);
+      return true;
+    },
+    waiter,
+    getSnapshot: () => snap,
+    thresholds: fastThresholds
+  });
+  assert.equal(resLand.ok, true);
+  assert.equal(resLand.verdict, ER2_VERDICTS.VERIFIED_ARRIVED);
 }
 
 // 8. Low-texture blank wall does NOT cause false VISUAL_UNVERIFIED

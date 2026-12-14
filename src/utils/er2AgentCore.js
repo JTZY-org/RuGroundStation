@@ -113,7 +113,7 @@ export class Er2ActionWaiter {
             }
           }
 
-          if (receipt.lowAglGuard) {
+          if (receipt.lowAglGuard && expectedSkillId !== 0xB0 && expectedSkillId !== 0xCB) {
             finish({ status: 'LOW_AGL_GUARD', receipt, reason: '超声波近地保护 (<25cm) 触发' });
             return;
           }
@@ -144,7 +144,13 @@ export class Er2ActionWaiter {
           }
 
           if (receipt.stateCode === ER2_ACTION_STATES.SENSOR_DEGRADED) {
-            finish({ status: 'SENSOR_DEGRADED', receipt, reason: '机端传感器/光流质量退化并已刹停 (SENSOR_DEGRADED)' });
+            const flagNames = [];
+            const ff = receipt.faultFlags ?? 0;
+            if (ff & 0x02) flagNames.push('FAILSAFE_OR_DISARM');
+            if (ff & 0x04) flagNames.push('ACCEL_CLIPPED');
+            if (ff & 0x80) flagNames.push('SONAR_LOW_AGL');
+            const detail = flagNames.length ? flagNames.join('/') : 'UNKNOWN';
+            finish({ status: 'SENSOR_DEGRADED', receipt, reason: `机端硬熔断已刹停 (SENSOR_DEGRADED: ${detail})` });
             return;
           }
 

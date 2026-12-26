@@ -203,6 +203,36 @@
   border-top: 1px solid rgba(255, 255, 255, 0.05);
 }
 
+/* 3D 估计单页锁定模式：严格一屏显示完，杜绝任何纵向/横向滚动条 */
+.app-container.ins3d-mode {
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-container.ins3d-mode .app-main {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-container.ins3d-mode .ins3d-page-view.active {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-container.ins3d-mode .app-footer {
+  display: none;
+}
+
 /* 航图页面专用模式：绝对固定撑满屏幕，完全锁死无外层滚动条 */
 .app-container.map-mode {
   height: 100vh;

@@ -1049,3 +1049,239 @@
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* UWB 实时定位与校准卡片 (CMD31 · 0xFD 0x08 / 0xDC) */
+.uwb-telemetry-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: rgba(15, 23, 42, 0.62);
+}
+
+.uwb-telemetry-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uwb-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uwb-cal-toggle {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uwb-cal-toggle.open {
+  background: rgba(14, 165, 233, 0.32);
+  color: #ffffff;
+}
+
+.uwb-cal-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.uwb-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+
+.uwb-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(2, 6, 23, 0.48);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.uwb-metric .label {
+  font-size: 0.66rem;
+  color: #94a3b8;
+}
+
+.uwb-metric .val {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+}
+
+.uwb-metric .val.warn {
+  color: #fca5a5;
+}
+
+.uwb-cal-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.22);
+}
+
+.uwb-cal-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+}
+
+.uwb-cal-status.info {
+  background: rgba(14, 165, 233, 0.18);
+  color: #bae6fd;
+}
+
+.uwb-cal-status.ok {
+  background: rgba(22, 101, 52, 0.32);
+  color: #86efac;
+}
+
+.uwb-cal-status.err {
+  background: rgba(153, 27, 27, 0.35);
+  color: #fca5a5;
+}
+
+.uwb-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.7);
+  overflow: hidden;
+}
+
+.uwb-progress-fill {
+  height: 100%;
+  background: #38bdf8;
+  transition: width 0.15s ease;
+}
+
+.uwb-cal-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.uwb-cal-label {
+  font-size: 0.7rem;
+  color: #94a3b8;
+  min-width: 68px;
+}
+
+.uwb-num-in {
+  width: 58px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(2, 6, 23, 0.7);
+  color: #f8fafc;
+  font-size: 0.74rem;
+}
+
+.uwb-btn {
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.8);
+  color: #e2e8f0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uwb-btn.primary {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(2, 132, 199, 0.35);
+  color: #e0f2fe;
+}
+
+.uwb-btn.warn {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(180, 83, 9, 0.28);
+  color: #fde68a;
+}
+
+.uwb-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.uwb-xy-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.uwb-xy-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.uwb-xy-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.uwb-xy-range {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.7);
+  color: #94a3b8;
+  font-size: 0.65rem;
+  cursor: pointer;
+}
+
+.uwb-xy-range.active {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(14, 165, 233, 0.28);
+  color: #e0f2fe;
+}
+
+.uwb-xy-caption {
+  font-size: 0.68rem;
+  color: #94a3b8;
+}
+
+.uwb-xy-clear {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.7);
+  color: #cbd5e1;
+  font-size: 0.66rem;
+  cursor: pointer;
+}
+
+.uwb-xy-svg {
+  width: 100%;
+  height: auto;
+  max-height: 260px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.18);
+  display: block;
+}

@@ -80,6 +80,7 @@ const MOTOR_STATUS_STALE_MS = 1000;
 const BOX_STATUS_STALE_MS = 1000;
 const TARGET_LOCK_STALE_MS = 1200;
 const ER2_ACTION_STALE_MS = 3000;
+const UWB_STATUS_STALE_MS = 3000;
 const MAX_CMD31_DRAIN_BURST = 2;
 const POLL_ROUND_MIN_INTERVAL_MS = 10; // 每圈最短 10ms (~90-100Hz)，吃满天空端 90fps 且避免 H3/浏览器空转
 
@@ -150,7 +151,14 @@ export function MspDashboard({
   onYoloBoxUpdate,
   onTargetLockUpdate,
   registerSelectTargetHandler,
+  registerSendCmd31Handler,
   onTelemetryUpdate,
+  onUwbStatusUpdate,
+  onUwbAnchorsUpdate,
+  onIns3dUpdate,
+  onAux6RcUpdate,
+  onDeviceSerialUpdate,
+  onBuildInfoUpdate,
   captureFrame,
   onEr2AnnotationUpdate,
   onEr2RunningChange,
@@ -163,6 +171,30 @@ export function MspDashboard({
   const shouldConnect = Boolean(isStreamActive || manualGcsConnect);
   const [isConnected, setIsConnected] = useState(false);
   const [connectedPort, setConnectedPort] = useState(null);
+  const [deviceSerial, setDeviceSerial] = useState(null);
+  const [serialCopied, setSerialCopied] = useState(false);
+  const [buildInfo, setBuildInfo] = useState(null);
+  const [buildCopied, setBuildCopied] = useState(false);
+  const deviceSerialRef = useRef(null);
+  deviceSerialRef.current = deviceSerial;
+
+  useEffect(() => {
+    if (!isConnected || (deviceSerial && deviceSerial !== 'UNKNOWN')) return;
+    let retries = 0;
+    const timer = window.setInterval(() => {
+      if (retries >= 6 || (deviceSerialRef.current && deviceSerialRef.current !== 'UNKNOWN')) {
+        window.clearInterval(timer);
+        return;
+      }
+      retries += 1;
+      try {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(createMSPFrame(MSP_COMMANDS.MSP_UID));
+        }
+      } catch {}
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [isConnected, deviceSerial]);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeTab, setActiveTab] = useState('tracking'); // 'tracking' | 'flight' | 'manual' // 'tracking' | 'flight' | 'manual'
   
@@ -504,6 +536,13 @@ export function MspDashboard({
     }
   }, [registerSelectTargetHandler, selectTargetTrack]);
 
+  useEffect(() => {
+    if (registerSendCmd31Handler) {
+      registerSendCmd31Handler(sendCmd31Payload);
+      return () => registerSendCmd31Handler(null);
+    }
+  }, [registerSendCmd31Handler, sendCmd31Payload]);
+
   // 轮询调度
   const advancePollCursor = useCallback(() => {
     cmd31DrainCountRef.current = 0;
@@ -559,7 +598,13 @@ export function MspDashboard({
     const decoded = decodeMSPPayload(frame.command, frame.payload);
     if (decoded) {
       if (frame.command === MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE) {
-        if (decoded.isEr2ActionStatus) {
+        if (decoded.isIns3dStatus) {
+          if (onIns3dUpdate) onIns3dUpdate({ ...decoded, receivedAt: Date.now() });
+        } else if (decoded.isUwbAnchors) {
+          if (onUwbAnchorsUpdate) onUwbAnchorsUpdate(decoded);
+        } else if (decoded.isUwbStatus) {
+          if (onUwbStatusUpdate) onUwbStatusUpdate({ ...decoded, receivedAt: Date.now() });
+        } else if (decoded.isEr2ActionStatus) {
           const nextEr2 = { ...decoded, receivedAt: Date.now() };
           setEr2ActionStatus(nextEr2);
           if (er2HandleActionStatusRef.current) er2HandleActionStatusRef.current(nextEr2);
@@ -582,6 +627,20 @@ export function MspDashboard({
           if (onYoloBoxUpdate) onYoloBoxUpdate(decoded);
         } else if (decoded.rawHex) {
           addLog(`机端CMD31 [${decoded.rawHex}]`, 'rx');
+        }
+      } else if (frame.command === MSP_COMMANDS.MSP_BUILD_INFO) {
+        if (decoded) {
+          setBuildInfo(decoded);
+          onBuildInfoUpdate?.(decoded);
+        }
+      } else if (frame.command === MSP_COMMANDS.MSP_UID) {
+        if (decoded?.deviceSerial) {
+          setDeviceSerial(decoded.deviceSerial);
+          onDeviceSerialUpdate?.(decoded.deviceSerial);
+        }
+      } else if (frame.command === MSP_COMMANDS.MSP_RC) {
+        if (decoded && decoded.aux6High != null) {
+          onAux6RcUpdate?.(decoded.aux6Pwm, decoded.aux6High);
         }
       } else if (
         frame.command === MSP_COMMANDS.MSP_STATUS ||
@@ -678,7 +737,7 @@ export function MspDashboard({
       // 一圈内使用微任务零延迟连发，避免浏览器 4ms 嵌套定时器钳制
       queueMicrotask(pollNext);
     }
-  }, [addLog, advancePollCursor, onTargetLockUpdate, onYoloBoxUpdate, pollNext, scheduleTelemetryFlush]);
+  }, [addLog, advancePollCursor, onIns3dUpdate, onTargetLockUpdate, onUwbAnchorsUpdate, onUwbStatusUpdate, onYoloBoxUpdate, pollNext, scheduleTelemetryFlush]);
 
   const connectAttemptRef = useRef(0);
   const probeTimerRef = useRef(null);
@@ -748,8 +807,17 @@ export function MspDashboard({
         }
         setIsConnected(true);
         setConnectedPort(port);
+        setDeviceSerial(null);
+        setBuildInfo(null);
+        onDeviceSerialUpdate?.(null);
+        onBuildInfoUpdate?.(null);
         setErrorMsg('');
         addLog(`GCS 已连接 ${url}`, 'success');
+        // Query hardware device serial (MSP_UID 160) & build info (MSP_BUILD_INFO 5) — optional, non-blocking
+        try {
+          ws.send(createMSPFrame(MSP_COMMANDS.MSP_UID));
+          ws.send(createMSPFrame(MSP_COMMANDS.MSP_BUILD_INFO));
+        } catch {}
         isPollingRef.current = true;
         currentPollIndex.current = 0;
         pollRoundRef.current = 0;
@@ -772,6 +840,10 @@ export function MspDashboard({
         } else if (connectAttemptRef.current === attemptId) {
           setIsConnected(false);
           setConnectedPort(null);
+          setDeviceSerial(null);
+          setBuildInfo(null);
+          onDeviceSerialUpdate?.(null);
+          onBuildInfoUpdate?.(null);
           isPollingRef.current = false;
         }
       };
@@ -904,6 +976,39 @@ export function MspDashboard({
           <div className={`arm-status-pill ${telemetry.armed === 'ARMED' ? 'armed' : 'disarmed'}`}>
             {telemetry.armed === 'ARMED' ? '已解锁' : '已上锁'}
           </div>
+          {isConnected && deviceSerial && (
+            <button
+              type="button"
+              className="action-pill"
+              style={{ fontFamily: 'monospace', fontSize: '0.7rem', letterSpacing: '0.03em' }}
+              title="点击复制飞控设备序列号 (MSP_UID 160)"
+              onClick={() => {
+                navigator.clipboard?.writeText(deviceSerial).then(() => {
+                  setSerialCopied(true);
+                  window.setTimeout(() => setSerialCopied(false), 1500);
+                }).catch(() => {});
+              }}
+            >
+              SN: {deviceSerial}{serialCopied ? ' ✓' : ''}
+            </button>
+          )}
+          {isConnected && buildInfo && (buildInfo.hash || buildInfo.date) && (
+            <button
+              type="button"
+              className="action-pill"
+              style={{ fontFamily: 'monospace', fontSize: '0.7rem', letterSpacing: '0.02em' }}
+              title={`构建时间: ${buildInfo.date || '—'}\nSRC: ${buildInfo.hash || '—'} · APM: ${buildInfo.apm || '—'}\nRC: ${buildInfo.rc || '—'} · IMU: ${buildInfo.imu || '—'} · BARO: ${buildInfo.baro || '—'}\n点击复制全部构建信息 (MSP_BUILD_INFO 5)`}
+              onClick={() => {
+                const summary = `date=${buildInfo.date} hash=${buildInfo.hash} apm=${buildInfo.apm} rc=${buildInfo.rc} imu=${buildInfo.imu} baro=${buildInfo.baro}`;
+                navigator.clipboard?.writeText(summary).then(() => {
+                  setBuildCopied(true);
+                  window.setTimeout(() => setBuildCopied(false), 1500);
+                }).catch(() => {});
+              }}
+            >
+              FW: {buildInfo.hash || buildInfo.date.slice(0, 16)}{buildCopied ? ' ✓' : ''}
+            </button>
+          )}
         </div>
         
         {/* 顶部快捷关键飞控条 */}

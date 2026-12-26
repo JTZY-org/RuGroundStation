@@ -1,4 +1,6 @@
 // MSP Protocol Constants
+import { decodeIns3dStatusPayload, decodeUwbAnchorsPayload, decodeUwbStatusPayload } from './uwbProtocol.js';
+
 export const MSP_PROTOCOL = {
   HEADER: 0x24,        // '$'
   VERSION: 0x4D,       // 'M'
@@ -34,6 +36,7 @@ export const MSP_COMMANDS = {
   MSP_NAV_STATUS: 121,
   MSP_NAV_CONFIG: 122,
   MSP_MOTOR_CONFIG: 131,
+  MSP_UID: 160,
   MSP_SET_MOTOR_CONFIG: 222,
   MSP_SET_MOTOR: 214,  // 0xD6
   MSP_SET_ARMING_DISABLED: 99,
@@ -257,6 +260,68 @@ export const decodeMSPPayload = (command, payload) => {
       };
     }
 
+    case MSP_COMMANDS.MSP_BUILD_INFO: {
+      if (!payload || payload.length === 0) return null;
+      let str = '';
+      for (let i = 0; i < payload.length; i++) {
+        const b = payload[i];
+        if (b === 0) break;
+        str += String.fromCharCode(b);
+      }
+      const text = str.trim();
+      if (!text) return null;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            date: String(parsed.date ?? ''),
+            hash: String(parsed.hash ?? ''),
+            apm: String(parsed.apm ?? ''),
+            rc: String(parsed.rc ?? ''),
+            imu: String(parsed.imu ?? ''),
+            baro: String(parsed.baro ?? ''),
+            raw: text
+          };
+        }
+      } catch {
+        // Legacy non-JSON MSP_BUILD_INFO fallback
+      }
+      return { date: text, hash: '', apm: '', rc: '', imu: '', baro: '', raw: text };
+    }
+
+    case MSP_COMMANDS.MSP_UID: {
+      if (!payload || payload.length === 0) {
+        return { deviceSerial: 'UNKNOWN', isUnknown: true };
+      }
+      let str = '';
+      for (let i = 0; i < payload.length; i++) {
+        const b = payload[i];
+        if (b === 0) break;
+        str += String.fromCharCode(b);
+      }
+      const cleaned = str.replace(/[\r\n\t ]+$/g, '').trim();
+      const serial = cleaned || 'UNKNOWN';
+      return {
+        deviceSerial: serial,
+        isUnknown: serial === 'UNKNOWN'
+      };
+    }
+
+    case MSP_COMMANDS.MSP_RC: {
+      if (payload.length < 2) return null;
+      const count = Math.floor(payload.length / 2);
+      const channels = [];
+      for (let i = 0; i < count; i++) {
+        channels.push(view.getUint16(i * 2, true));
+      }
+      const aux6Pwm = channels.length >= 10 ? channels[9] : null;
+      return {
+        channels,
+        aux6Pwm,
+        aux6High: aux6Pwm != null ? aux6Pwm >= 1650 : null
+      };
+    }
+
     case MSP_COMMANDS.MSP_RU_VIDEO_INFO: {
       if (payload.length < 2) return null;
       return {
@@ -266,6 +331,21 @@ export const decodeMSPPayload = (command, payload) => {
 
     case MSP_COMMANDS.MSP_RU_CUSTOM_MESSAGE: {
       if (payload.length === 0) return { message: "(No message / queue empty)" };
+
+      // 0xFD 0x08 UWB 实时状态、XY 定位与校准进度（契约 uwb-gui-cmd31-v1，20 字节 LE）
+      if (payload.length >= 20 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x08) {
+        return decodeUwbStatusPayload(payload);
+      }
+
+      // 0xFD 0x09 UWB 基站坐标表下行（<BBBB + count * <Bhh，count <= 8）
+      if (payload.length >= 4 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x09) {
+        return decodeUwbAnchorsPayload(payload);
+      }
+
+      // 0xFD 0x0A 飞控 3D 惯导融合估计遥测（20 字节 LE，<BBBBhhhhhhHh，10-15 Hz）
+      if (payload.length >= 20 && view.getUint8(0) === 0xFD && view.getUint8(1) === 0x0A) {
+        return decodeIns3dStatusPayload(payload);
+      }
 
       // 0xFD 0x07 具身控制动作状态回执（契约 er2-embodied-cmd31-v2 Rev 2，向下兼容 v1 12B）：
       // v1 (12B LE): <BBBBhhhh: magic(0xFD), subtype(0x07), skill_id(u8), state_flags(u8),

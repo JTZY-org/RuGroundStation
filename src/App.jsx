@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { VideoPlayer } from './components/VideoPlayer';
 import { MspDashboard } from './components/MspDashboard';
 import { GcsMapView } from './components/GcsMapView';
@@ -25,6 +25,14 @@ import './App.css';
 
 function App() {
   const [currentPage, setCurrentPage] = useState('flight'); // 'flight' | 'ins3d' | 'map'
+  const currentPageRef = useRef('flight');
+  currentPageRef.current = currentPage;
+  const latestResolvedInsRef = useRef(null);
+  const insTrailRef = useRef([]);
+  const uwbTrailRef = useRef([]);
+  const lastInsUiCommitRef = useRef(0);
+  const lastUwbUiCommitRef = useRef(0);
+  const lastTelUiCommitRef = useRef(0);
   const [yoloBox, setYoloBox] = useState(null);
   const [targetLockStatus, setTargetLockStatus] = useState(null);
   const [er2Annotations, setEr2Annotations] = useState(null);
@@ -326,7 +334,6 @@ function App() {
 
   const handleUwbStatusUpdate = useCallback((nextUwb) => {
     latestUwbRef.current = nextUwb;
-    setUwbStatus(nextUwb);
     if (nextUwb && typeof nextUwb.aux6High === 'boolean') {
       processAux6Signal(nextUwb.aux6High, null, 'uwb');
     }
@@ -346,13 +353,21 @@ function App() {
       }
     }
     if (nextUwb?.valid && Number.isFinite(nextUwb.xM) && Number.isFinite(nextUwb.yM)) {
-      setUwbTrail((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && Math.hypot(nextUwb.xM - last.x, nextUwb.yM - last.y) < 0.008) return prev;
-        return [...prev.slice(-199), { x: nextUwb.xM, y: nextUwb.yM }];
-      });
+      const prev = uwbTrailRef.current;
+      const last = prev[prev.length - 1];
+      if (!last || Math.hypot(nextUwb.xM - last.x, nextUwb.yM - last.y) >= 0.008) {
+        uwbTrailRef.current = [...prev.slice(-199), { x: nextUwb.xM, y: nextUwb.yM }];
+      }
     }
-  }, [processAux6Signal]);
+    // Avoid re-rendering root App when user is not on 3D tab; throttle to ~30Hz on 3D tab
+    if (currentPageRef.current !== 'ins3d') return;
+    const nowMs = performance.now();
+    if (nowMs - lastUwbUiCommitRef.current >= 33) {
+      lastUwbUiCommitRef.current = nowMs;
+      setUwbStatus(nextUwb);
+      setUwbTrail(uwbTrailRef.current);
+    }
+  }, [handleChangeRoomYawOffsetDeg, processAux6Signal]);
 
   const handleTareInsToUwb = useCallback(() => {
     const ins = latestInsRef.current;
@@ -386,12 +401,14 @@ function App() {
       };
     }
     setInsTareActive(true);
+    insTrailRef.current = [];
     setInsTrail([]);
   }, []);
 
   const handleClearInsTare = useCallback(() => {
     insTareRef.current = { x: 0, y: 0, worldFrame: true, active: false };
     setInsTareActive(false);
+    insTrailRef.current = [];
     setInsTrail([]);
   }, []);
 
@@ -455,15 +472,23 @@ function App() {
       enuVelYMps: enuVy,
       enuVelZMps: nextIns.velZMps || 0
     };
-    setIns3d(resolved);
+    latestResolvedInsRef.current = resolved;
 
     if (resolved.insValid && Number.isFinite(enuX) && Number.isFinite(enuY)) {
       const pz = resolved.enuPosZM;
-      setInsTrail((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && Math.hypot(enuX - last.x, enuY - last.y, pz - last.z) < 0.01) return prev;
-        return [...prev.slice(-239), { x: enuX, y: enuY, z: pz }];
-      });
+      const prev = insTrailRef.current;
+      const last = prev[prev.length - 1];
+      if (!last || Math.hypot(enuX - last.x, enuY - last.y, pz - last.z) >= 0.01) {
+        insTrailRef.current = [...prev.slice(-239), { x: enuX, y: enuY, z: pz }];
+      }
+    }
+    // Never re-render root App at 50Hz when user is on Flight/Map tab; throttle to ~30Hz on 3D tab
+    if (currentPageRef.current !== 'ins3d') return;
+    const nowMs = performance.now();
+    if (nowMs - lastInsUiCommitRef.current >= 33) {
+      lastInsUiCommitRef.current = nowMs;
+      setIns3d(resolved);
+      setInsTrail(insTrailRef.current);
     }
   }, []);
   const selectTargetHandlerRef = useRef(null);
@@ -505,8 +530,24 @@ function App() {
   const handleTelemetryUpdate = useCallback((snap) => {
     if (Number.isFinite(snap?.yaw)) latestYawRef.current = snap.yaw;
     latestArmedRef.current = Boolean(snap?.armed === true || snap?.armed === 'ARMED');
-    setTelemetry(snap);
+    // Flight tab reads telemetry directly inside MspDashboard; avoid 60Hz root App re-renders while on Flight tab
+    if (currentPageRef.current === 'flight') return;
+    const nowMs = performance.now();
+    if (nowMs - lastTelUiCommitRef.current >= 33) {
+      lastTelUiCommitRef.current = nowMs;
+      setTelemetry(snap);
+    }
   }, []);
+
+  // Immediately flush cached refs to UI when switching to 3D tab
+  useEffect(() => {
+    if (currentPage === 'ins3d') {
+      if (latestResolvedInsRef.current) setIns3d(latestResolvedInsRef.current);
+      if (latestUwbRef.current) setUwbStatus(latestUwbRef.current);
+      setInsTrail(insTrailRef.current);
+      setUwbTrail(uwbTrailRef.current);
+    }
+  }, [currentPage]);
 
   return (
     <div className={`app-container ${currentPage === 'map' ? 'map-mode' : ''} ${currentPage === 'ins3d' ? 'ins3d-mode' : ''}`}>
@@ -648,6 +689,8 @@ function App() {
             onClearInsTare={handleClearInsTare}
             onSendCmd31={handleSendCmd31}
             onClearTrails={() => {
+              insTrailRef.current = [];
+              uwbTrailRef.current = [];
               setInsTrail([]);
               setUwbTrail([]);
               localEnuIntRef.current = { x: 0, y: 0, ts: Date.now(), initialized: false };

@@ -81,7 +81,7 @@ const BOX_STATUS_STALE_MS = 1000;
 const TARGET_LOCK_STALE_MS = 1200;
 const ER2_ACTION_STALE_MS = 3000;
 const UWB_STATUS_STALE_MS = 3000;
-const MAX_CMD31_DRAIN_BURST = 2;
+const MAX_CMD31_DRAIN_BURST = 4;
 const POLL_ROUND_MIN_INTERVAL_MS = 10; // 每圈最短 10ms (~90-100Hz)，吃满天空端 90fps 且避免 H3/浏览器空转
 
 const pwmToPercent = (pwm) => {
@@ -571,7 +571,7 @@ export function MspDashboard({
     pollTimerRef.current = setTimeout(() => {
       advancePollCursor();
       pollNext();
-    }, 60);
+    }, 120);
 
     const baseLen = pollCycle.current.length;
     const cmd = currentPollIndex.current < baseLen
